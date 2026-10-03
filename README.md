@@ -24,7 +24,9 @@ at any time to make the island feel like your own.
 ## Installation
 
 1. Install BepInEx for On-Together.
-2. Install the package through a mod manager, or copy its included `BepInEx` folder into the game directory.
+2. Install the package through a mod manager, or by hand: copy only the package's `BepInEx`
+   folder into the game directory. The other files in the package (README, changelog, manifest,
+   icon, licence) are for Thunderstore and do not need copying.
 3. Start the game. Press **F11** to open the live settings menu; press **F4** to reload the configuration file.
 
 The mod uses the plugin folder `On-Together_Day_and_Night` and creates the configuration file

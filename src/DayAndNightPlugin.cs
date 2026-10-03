@@ -18,7 +18,7 @@ namespace OnTogetherDayAndNight
     {
         // Iterations on top of the released 1.0.1 while the autumn update is being tried out.
         // The Thunderstore manifest stays at the last published x.y.z until a release is cut.
-        public const string PluginVersion = "1.0.1.10";
+        public const string PluginVersion = "1.0.3";
 
         // -------- grading config --------
         private ConfigEntry<bool> _gradingEnabled;
@@ -97,6 +97,8 @@ namespace OnTogetherDayAndNight
         private ConfigEntry<bool> _campfireLightsEnabled;
         private ConfigEntry<bool> _treeLanternLightsEnabled;
         private ConfigEntry<bool> _playTowerSunLightEnabled;
+        private ConfigEntry<bool> _schoolRingLights;
+        private ConfigEntry<float> _schoolRingBrightness;
         private ConfigEntry<bool> _deviceScreensGlow;
 
         // -------- water config --------
@@ -201,6 +203,8 @@ namespace OnTogetherDayAndNight
         private ConfigEntry<float> _windVolume;
         private ConfigEntry<float> _crowVolume;
         private ConfigEntry<float> _crowCallsPerMinute;
+        private ConfigEntry<bool> _activitySoundsEnabled;
+        private ConfigEntry<float> _activitySoundVolume;
         private ConfigEntry<bool> _leafStepPuffs;
 
         // -------- in-game config menu --------
@@ -307,6 +311,86 @@ namespace OnTogetherDayAndNight
         }
         private readonly List<CampfireEmissionState> _campfireEmissionStates =
             new List<CampfireEmissionState>();
+        // The two ring bands on the school room's ceiling. The white underside of each band is a
+        // submesh of its own whose faces all point straight down, so an overlay draws that one
+        // submesh a second time as the light. The game's own material is never touched.
+        private sealed class SchoolRingGlowState
+        {
+            public GameObject Overlay;
+            public Material Glow;
+            public Material Hidden;
+            // The light the room throws back onto its own ceiling. See AddSchoolCeilingWash.
+            public GameObject Wash;
+            public Mesh WashMesh;
+            public Material WashMaterial;
+            public float WashStrength;
+        }
+        private readonly List<SchoolRingGlowState> _schoolRingGlows = new List<SchoolRingGlowState>();
+        // The school room's window glass, and the render queue each of its materials had before
+        // this plugin moved it. See UpdateSchoolGlassOrder.
+        private readonly List<Renderer> _schoolGlassRenderers = new List<Renderer>();
+        private readonly Dictionary<Material, int> _schoolGlassOriginalQueues = new Dictionary<Material, int>();
+        private Renderer _schoolRingRenderer;
+        private float _nextSchoolScan;
+        private float _nextSchoolGlassAssert;
+        private bool _schoolCameraInside;
+        private float _schoolGlassRadius;
+        private int _schoolGlowQueue = SchoolGlowFallbackQueue;
+        // Past the leaves (3200) and the lamp halos (3201), so both are seen through the glass.
+        private const int SchoolGlassInsideQueue = 3250;
+        private const int SchoolGlowFallbackQueue = 2600;
+        // The room as a volume: the circle of its glass, from the floor to the top of the roof.
+        // Leaves and rain have no collision, so without this they fall straight through the roof
+        // and blow in through the windows. See KeepWeatherOutOfSchool.
+        private bool _schoolRoomKnown;
+        private Vector3 _schoolRoomCentre;
+        private float _schoolRoomRadius;
+        private float _schoolRoomFloor;
+        private float _schoolRoomCeiling;
+        private Bounds _schoolRoomBounds;
+        private ParticleSystem.Particle[] _schoolCullParticles = new ParticleSystem.Particle[256];
+        private int _schoolCulledRain, _schoolCulledLeaves;
+        private float _nextSchoolCullLog;
+        // The greenhouse as a volume: its building's own box, turned with the building, topped by
+        // a height field of the roof measured off the building's collider. See DefineGreenhouse.
+        private bool _greenhouseKnown;
+        private Transform _greenhouseFrame;
+        private Bounds _greenhouseLocal;
+        private Bounds _greenhouseWorldBounds;
+        private Matrix4x4 _greenhouseWorldToLocal;
+        private float[] _greenhouseRoof;
+        private bool[] _greenhouseCovered;
+        private float[] _greenhouseDepth;
+        private const int GreenhouseRoofSamples = 25;
+        private float _nextGreenhouseScan;
+        // Rain heard from indoors is a second, fixed-filter copy of the outdoor layers, and the
+        // two are cross-faded by how far the player stands inside a wall. See UpdateIndoorRainSound.
+        private GameObject _indoorWeatherAudioObject;
+        private AudioSource _indoorRainAudioSource;
+        private AudioSource _indoorRainDetailAudioSource;
+        private AudioSource _indoorThunderAudioSource;
+        private AudioLowPassFilter _rainIndoorLowPass;
+        private AudioReverbFilter _rainIndoorReverb;
+        private int _indoorRainRoom = -1;
+        private float _indoorRainWeight;
+        // Indoor plants stay green in autumn. See ApplyIndoorGreens.
+        private readonly Dictionary<Material, Material> _indoorGreenCopies = new Dictionary<Material, Material>();
+        private readonly Dictionary<Renderer, Material[]> _indoorGreenRenderers = new Dictionary<Renderer, Material[]>();
+        private readonly List<IndoorBushState> _indoorGreenBushes = new List<IndoorBushState>();
+        // Set when a room is found after the season was applied, so the next rescan redoes it.
+        private bool _seasonRoomsPending;
+        private readonly Dictionary<Material, SeasonMaterialState> _indoorGreenStates =
+            new Dictionary<Material, SeasonMaterialState>();
+        private float _nextIndoorGreenScan;
+        private readonly HashSet<Renderer> _indoorGreenRejected = new HashSet<Renderer>();
+        private sealed class IndoorBushState
+        {
+            public Matrix4x4[] Matrices;
+            public int Index;
+            public Matrix4x4 Original;
+            public MeshRenderer Renderer;
+            public bool WasEnabled;
+        }
         private sealed class DeviceScreenState
         {
             public Renderer Source;
@@ -1094,16 +1178,16 @@ namespace OnTogetherDayAndNight
             _gradingEnabled = Config.Bind("Grading", "Enabled", true,
                 "Master switch for the Day and Night colour grade (white balance, exposure, contrast, shadow tone). " +
                 "F6 toggles it live for A/B comparison.");
-            _temperature = Config.Bind("Grading", "Temperature", 0f,
+            _temperature = Config.Bind("Grading", "Temperature", 20f,
                 "White balance temperature, -100 (cold) to 100 (warm). Negative values counteract the game's warm cast.");
-            _tint = Config.Bind("Grading", "Tint", 10f,
+            _tint = Config.Bind("Grading", "Tint", 20f,
                 "White balance green-magenta tint, -100 to 100. Positive counteracts the green cast of the " +
                 "grass-dominated daylight scenes.");
             _postExposure = Config.Bind("Grading", "Post exposure", 0f,
                 "Exposure adjustment in EV. Zero preserves the clear authored highlights and sun disc.");
-            _contrast = Config.Bind("Grading", "Contrast", 14f,
+            _contrast = Config.Bind("Grading", "Contrast", 10f,
                 "Contrast, -100 to 100. Positive values give shadows more presence.");
-            _saturation = Config.Bind("Grading", "Saturation", 3f,
+            _saturation = Config.Bind("Grading", "Saturation", 4f,
                 "Saturation, -100 to 100.");
             _dayColorFilter = Config.Bind("Grading", "Day color filter", new Color(1f, 0.98f, 1f, 1f),
                 "Final daylight RGB multiplier. Kept very close to white so the grade removes only the green " +
@@ -1132,9 +1216,9 @@ namespace OnTogetherDayAndNight
             _replaceSkybox = Config.Bind("Sky", "Replace skybox", true,
                 "Replaces the flat sky with a procedural atmosphere: deep blue zenith fading to a pale horizon, " +
                 "plus a visible sun disc that follows the scene's directional light. F5 toggles it live.");
-            _atmosphereThickness = Config.Bind("Sky", "Atmosphere thickness", 0.7f,
+            _atmosphereThickness = Config.Bind("Sky", "Atmosphere thickness", 0.9f,
                 "0.5-2. Higher values deepen the blue but also whiten the horizon haze.");
-            _skyExposure = Config.Bind("Sky", "Exposure", 1.2f,
+            _skyExposure = Config.Bind("Sky", "Exposure", 0.81f,
                 "Skybox brightness.");
             _sunSize = Config.Bind("Sky", "Sun size", 0.028f,
                 "Apparent size of the daytime sun. The default keeps it compact and consistent through dawn and dusk.");
@@ -1152,7 +1236,7 @@ namespace OnTogetherDayAndNight
             _newMoonBrightness = Config.Bind("Sky", "New moon light multiplier", 0.6f,
                 "0-1. Night directional-light brightness at new moon relative to full moon. Full moon always " +
                 "uses the existing Night brightness value as its baseline.");
-            _moonSize = Config.Bind("Sky", "Moon angular size", 0.075f,
+            _moonSize = Config.Bind("Sky", "Moon angular size", 0.05f,
                 "Apparent size of the moon in the night sky.");
             _moonColor = Config.Bind("Sky", "Moon color", new Color(0.82f, 0.9f, 1f, 1f),
                 "Tint of the illuminated lunar surface and its subtle halo.");
@@ -1179,14 +1263,14 @@ namespace OnTogetherDayAndNight
             _redDuskChance = Config.Bind("Sky", "Crimson twilight chance", 0.03f,
                 "0-1. Probability of a deep crimson twilight. Checked before the pink roll. Dawns take " +
                 "this roll at 30% of the configured chance.");
-            _twilightWidth = Config.Bind("Sky", "Twilight width", 18f,
+            _twilightWidth = Config.Bind("Sky", "Twilight width", 15f,
                 "2-90 degrees of sun elevation. How far above and below the horizon a dawn or dusk "
                 + "reaches at all. Larger makes twilight last longer.");
-            _twilightFalloff = Config.Bind("Sky", "Twilight falloff", 3f,
+            _twilightFalloff = Config.Bind("Sky", "Twilight falloff", 1.6f,
                 "0.2-8. Shape of the twilight inside that width. 1 is a straight ramp, so the sky "
                 + "starts colouring while the sun is still high. Higher pushes the colour into the "
                 + "last few degrees before the horizon and keeps the rest of the day clean.");
-            _twilightWorldTint = Config.Bind("Sky", "Twilight world tint", 0.5f,
+            _twilightWorldTint = Config.Bind("Sky", "Twilight world tint", 0.77f,
                 "0-1. How strongly the whole frame (ground, buildings, characters, sea) is pulled " +
                 "toward the twilight color while the sun crosses the horizon. 0 = only the sky and " +
                 "the low sun change color, like before.");
@@ -1276,7 +1360,7 @@ namespace OnTogetherDayAndNight
                 "Compass direction the sunlight comes from, 0-360 degrees.");
             _sunIntensity = Config.Bind("Sun", "Intensity multiplier", 1f,
                 "Multiplier on the sun light intensity.");
-            _sunShadowStrength = Config.Bind("Sun", "Shadow strength", 0.65f,
+            _sunShadowStrength = Config.Bind("Sun", "Shadow strength", 0.75f,
                 "0-1. How dark sun shadows are. The game's original value is 0.22 (nearly invisible).");
             _shadowDistance = Config.Bind("Sun", "Shadow distance", 220f,
                 "Distance in world units within which shadows render, measured from the CAMERA. Zoomed-out " +
@@ -1345,9 +1429,9 @@ namespace OnTogetherDayAndNight
             _deckStringLightsEnabled = Config.Bind("Lamps", "Colorful hanging string lights", true,
                 "Adds point lights and visible halos to the original Tool Shop deck-light bulbs. " +
                 "Their colors travel smoothly through a rainbow at night.");
-            _deckStringLightRange = Config.Bind("Lamps", "Hanging string light range", 2f,
+            _deckStringLightRange = Config.Bind("Lamps", "Hanging string light range", 2.4f,
                 "2-12. Point-light range for each hanging bulb.");
-            _deckStringLightIntensity = Config.Bind("Lamps", "Hanging string light intensity", 0.2f,
+            _deckStringLightIntensity = Config.Bind("Lamps", "Hanging string light intensity", 0.25f,
                 "0-5. Brightness for each hanging bulb before the shared local-light budget is applied.");
             _deckStringColorCycleSeconds = Config.Bind("Lamps", "Hanging string color cycle seconds", 18f,
                 "4-90. Seconds for the hanging bulbs to complete one smooth rainbow cycle.");
@@ -1364,6 +1448,13 @@ namespace OnTogetherDayAndNight
                 "Swings and coloured string bulbs are not affected.");
             _playTowerSunLightEnabled = Config.Bind("Lamps", "Play Tower sun lamp", true,
                 "Adds a warm-yellow point light to the native MD_PlayTower_PlanetSun ornament.");
+            _schoolRingLights = Config.Bind("Lamps", "School ceiling ring lights", true,
+                "Lights the white underside of the two ring bands on the school room's ceiling after dusk " +
+                "and in rain, with five warm downlights beneath them that light the room and leave the " +
+                "ceiling alone. The glow is drawn over the game's mesh; its own material is never changed.");
+            _schoolRingBrightness = Config.Bind("Lamps", "School ceiling ring brightness", 1.4f,
+                "0-2. Multiplier on the school room's downlights. The ring glow itself is unaffected. " +
+                "Lower keeps the room dim, like studying late; higher lights it like a daytime classroom.");
             _deviceScreensGlow = Config.Bind("Lamps", "Personal device screen glow", true,
                 "Adds a subtle self-lit look to the player's phone, laptop, and handheld game-console screens.");
 
@@ -1388,7 +1479,7 @@ namespace OnTogetherDayAndNight
             _nightWaterfallFoamBrightness = Config.Bind("Water", "Night waterfall foam brightness", 0.55f,
                 "Brightness of actual fountain and waterfall spray particles at deep night. Only the particle " +
                 "start color is adjusted; the original particle materials remain untouched.");
-            _seaSkyReflection = Config.Bind("Water", "Sea reflects sky color", 0.68f,
+            _seaSkyReflection = Config.Bind("Water", "Sea reflects sky color", 0.85f,
                 "0-1. How strongly the sea mirrors the color of the sky this plugin is currently drawing. " +
                 "It drives the water's horizon color hardest, its shallow and deep body colors less, so a pink " +
                 "or golden dusk sky produces a pink or golden sea instead of a grey in-between step. " +
@@ -1397,13 +1488,13 @@ namespace OnTogetherDayAndNight
                 "Draws the specular track a low sun lays across the water, from the viewer out to the " +
                 "horizon. Water material colors are uniform over the whole sea, so this is the only part " +
                 "of a sunset that changes with which way you are facing.");
-            _sunGlitterStrength = Config.Bind("Water", "Sun glitter strength", 1f,
+            _sunGlitterStrength = Config.Bind("Water", "Sun glitter strength", 0.44f,
                 "0-2. Opacity multiplier for the sun's track on the water.");
-            _sunGlitterCoverage = Config.Bind("Water", "Sun glitter coverage", 52f,
+            _sunGlitterCoverage = Config.Bind("Water", "Sun glitter coverage", 51f,
                 "10-80 degrees. How far down from the horizon the track reaches, measured on screen "
                 + "rather than in metres, so it covers the same share of the water whether you are "
                 + "standing on the beach or looking down from the air. Higher covers more sea.");
-            _sunGlitterSpread = Config.Bind("Water", "Sun glitter spread", 26f,
+            _sunGlitterSpread = Config.Bind("Water", "Sun glitter spread", 74.1f,
                 "5-60 degrees. Half-width of the track where it is widest, next to the viewer. It "
                 + "narrows toward the sun on its own, the way a real specular path does.");
             _twilightSeaBrightness = Config.Bind("Water", "Twilight sea brightness", 0.66f,
@@ -1413,7 +1504,7 @@ namespace OnTogetherDayAndNight
             _waterShadowOverlayEnabled = Config.Bind("Water", "Directional shadow overlay", true,
                 "Adds a transparent real-shadow receiver over the original horizontal water mesh. The native " +
                 "Stylized Water material, including waves, foam and reflections, is left unchanged.");
-            _waterShadowOverlayStrength = Config.Bind("Water", "Directional shadow overlay strength", 0.36f,
+            _waterShadowOverlayStrength = Config.Bind("Water", "Directional shadow overlay strength", 0.5f,
                 "0.02-0.60. Opacity of the additional receiver: lower is subtler, higher makes sun shadows " +
                 "on water easier to read.");
 
@@ -1432,7 +1523,7 @@ namespace OnTogetherDayAndNight
 
             _toonShading = Config.Bind("Shading", "Boost toon shadow contrast", true,
                 "Improves light and shadow definition on scenery and characters while preserving their colors.");
-            _shadeDarkness = Config.Bind("Shading", "Shade darkness", 0.66f,
+            _shadeDarkness = Config.Bind("Shading", "Shade darkness", 0.8f,
                 "Shadowed areas show the base color multiplied by this factor. Lower = darker, higher-contrast " +
                 "shadows. 1 restores the (invisible) vanilla look.");
             _surfaceShadeStep = Config.Bind("Shading", "Main island surface shade step", 0.42f,
@@ -1441,15 +1532,15 @@ namespace OnTogetherDayAndNight
                 "Controls how clearly soft shadows appear on the main island around noon.");
             _surfaceSystemShadowLevel = Config.Bind("Shading", "Main island system shadow level", -0.12f,
                 "Fine adjustment for keeping shadows consistent across grass, paths, and roads (-0.5 to 0.5).");
-            _playerShadeDarkness = Config.Bind("Shading", "Player shade darkness", 0.83f,
+            _playerShadeDarkness = Config.Bind("Shading", "Player shade darkness", 0.86f,
                 "0.3-1. Player-only shade brightness. Kept higher than world shadows so faces and clothing do " +
                 "not turn into a flat dark silhouette.");
-            _playerSystemShadowLevel = Config.Bind("Shading", "Player system shadow level", -0.05f,
+            _playerSystemShadowLevel = Config.Bind("Shading", "Player system shadow level", -0.24f,
                 "Fine adjustment for shadow visibility on characters only (-0.5 to 0.5).");
-            _playerShadeStep = Config.Bind("Shading", "Player shade step", 0.45f,
+            _playerShadeStep = Config.Bind("Shading", "Player shade step", 0.4f,
                 "Controls how much of a character is covered by the darker shade (0-1). Lower values keep faces brighter.");
 
-            _ambientCoolShift = Config.Bind("Ambient", "Cool shift", 0.16f,
+            _ambientCoolShift = Config.Bind("Ambient", "Cool shift", 0.15f,
                 "0-1. Nudges ambient light (what fills the shadows) toward a cooler blue-gray.");
             _ambientIntensity = Config.Bind("Ambient", "Intensity multiplier", 1f,
                 "Multiplier for ambient light intensity.");
@@ -1467,7 +1558,7 @@ namespace OnTogetherDayAndNight
             _rainNatureMultiplier = Config.Bind("Nature ambience", "Rain volume multiplier", 0.18f,
                 "0-1. Remaining nature-bed volume under full rain, keeping rain from becoming a noisy wall.");
 
-            _seasonTheme = Config.Bind("Season", "Theme", "Summer",
+            _seasonTheme = Config.Bind("Season", "Theme", "Autumn",
                 "Summer or Autumn. Summer is the game as authored. Autumn repaints the round tree " +
                 "canopies, bushes, flower beds, grass tufts and - unless the ground switch below is " +
                 "off - the lawn and its paths into red, orange and gold, drops leaves far more often, " +
@@ -1478,17 +1569,17 @@ namespace OnTogetherDayAndNight
             _autumnGroundRecolor = Config.Bind("Season", "Recolour lawn and paths", true,
                 "Includes the island lawn and the nature paths crossing it in the autumn repaint. " +
                 "Turn this off to keep the ground green and change only the planting.");
-            _canopyShadeBrightness = Config.Bind("Season", "Canopy shade brightness", 0.6f,
+            _canopyShadeBrightness = Config.Bind("Season", "Canopy shade brightness", 0.75f,
                 "0.3-1. How light the shaded side of a round tree canopy is, the same way the " +
                 "[Shading] shade sliders work for everything else. 1 is almost no shading; lower " +
                 "deepens the underside of every canopy, the band beneath it, and the difference " +
                 "between the upper and lower discs of one tree.");
-            _canopyShading = Config.Bind("Season", "Canopy shading", 0.5f,
+            _canopyShading = Config.Bind("Season", "Canopy shading", 0.69f,
                 "0-1. How much of each round canopy is taken up by the dark band along its underside. " +
                 "The shader that draws these canopies has no lighting of its own, so this band, plus " +
                 "the ramp inside each disc, is where all of their light and shade comes from. 0 makes " +
                 "them flat blocks of colour; too high and the crowns go dark.");
-            _autumnWarmFilter = Config.Bind("Season", "Warm filter", 0.75f,
+            _autumnWarmFilter = Config.Bind("Season", "Warm filter", 0.15f,
                 "0-1. Strength of a warm amber cast over the whole autumn frame. It works on top of " +
                 "the normal colour grade and follows the day cycle, so nights stay cool.");
             _leafFallRate = Config.Bind("Season", "Leaf fall rate", 1.5f,
@@ -1511,7 +1602,7 @@ namespace OnTogetherDayAndNight
             _groundLeafLifetime = Config.Bind("Season", "Ground leaf lifetime", 0f,
                 "Seconds a leaf lies on the ground before fading out. 0 means they never fade: the " +
                 "layer fills to the limit above and then stays.");
-            _autumnSunElevation = Config.Bind("Season", "Sun elevation multiplier", 0.76f,
+            _autumnSunElevation = Config.Bind("Season", "Sun elevation multiplier", 0.75f,
                 "0.4-1. Scales the noon sun height in autumn. The sun sitting lower all day is most " +
                 "of what makes autumn light read as autumn: longer shadows, and everything lit more " +
                 "from the side than from above. 1 keeps the summer arc.");
@@ -1521,7 +1612,7 @@ namespace OnTogetherDayAndNight
             _leavesOnWater = Config.Bind("Season", "Leaves land on water", true,
                 "Fallen leaves may also settle on the sea and the ponds, where they drift slowly " +
                 "instead of lying still. They count against the same ground-leaf limit.");
-            _autumnWaterTint = Config.Bind("Season", "Water depth tint", 0.5f,
+            _autumnWaterTint = Config.Bind("Season", "Water depth tint", 0.76f,
                 "0-1. Pulls the sea and the ponds toward a deeper, colder blue in autumn. The " +
                 "horizon band takes only a third of it: where sea meets sky it has to keep " +
                 "following the sky, or dusk lands on grey.");
@@ -1535,7 +1626,7 @@ namespace OnTogetherDayAndNight
                 "perforated copy of the canopy is drawn into the shadow map in their place, which " +
                 "breaks the shadow up into dapples. Costs one extra instanced draw per canopy batch, " +
                 "shadow-only, and the holes make the shadow pass cheaper rather than dearer.");
-            _canopyShadowGaps = Config.Bind("Sun", "Dapple density", 0.42f,
+            _canopyShadowGaps = Config.Bind("Sun", "Dapple density", 0.14f,
                 "0-1. How much of the perforated canopy is holes. Holes are weighted toward the edge " +
                 "of the crown, so the middle of the shadow stays solid the way a real canopy does.");
 
@@ -1550,6 +1641,15 @@ namespace OnTogetherDayAndNight
                 "Needs audio/crow_call.ogg (or .wav/.mp3); silent without it.");
             _crowCallsPerMinute = Config.Bind("Nature ambience", "Crow calls per minute", 0.7f,
                 "How often a crow calls during an autumn day. 0 turns them off.");
+            if (ActivitySoundsReady)
+            {
+                _activitySoundsEnabled = Config.Bind("Activity sounds", "Enabled", true,
+                    "Everyone focusing nearby - you included - makes the small sound of what they are doing: " +
+                    "pages turning, typing, a pencil, knitting needles, a bowl of ramen. The nearest eight are " +
+                    "heard, fading out by about fourteen metres.");
+                _activitySoundVolume = Config.Bind("Activity sounds", "Volume", 0.6f,
+                    "0-1. Overall volume of the sounds people make while they focus.");
+            }
             _leafStepPuffs = Config.Bind("Season", "Kick up leaves when walking", true,
                 "Walking over fallen leaves in autumn scatters a few scraps of leaf backwards from " +
                 "your feet, which bounce and settle.");
@@ -1616,12 +1716,74 @@ namespace OnTogetherDayAndNight
                 changed = true;
             }
 
+            if (_configRevision.Value < 4)
+            {
+                // 1.0.3 turns autumn on by default and adopts a tuned look. The saved config holds
+                // every entry - BepInEx writes them all out on first run - so a new default in the
+                // code reaches nobody who already has the mod. Each entry that still holds exactly
+                // the 1.0.2 default is therefore moved to the new one; anything a player set
+                // themselves, from the menu or the file, is left as it is.
+                int adopted = 0;
+                adopted += AdoptDefault(_seasonTheme, "Summer");
+                adopted += AdoptDefault(_autumnWarmFilter, 0.75f);
+                adopted += AdoptDefault(_autumnWaterTint, 0.5f);
+                adopted += AdoptDefault(_canopyShadeBrightness, 0.6f);
+                adopted += AdoptDefault(_canopyShading, 0.5f);
+                adopted += AdoptDefault(_autumnSunElevation, 0.76f);
+                adopted += AdoptDefault(_ambientCoolShift, 0.16f);
+                adopted += AdoptDefault(_contrast, 14f);
+                adopted += AdoptDefault(_saturation, 3f);
+                adopted += AdoptDefault(_temperature, 0f);
+                adopted += AdoptDefault(_tint, 10f);
+                adopted += AdoptDefault(_deckStringLightIntensity, 0.2f);
+                adopted += AdoptDefault(_deckStringLightRange, 2f);
+                adopted += AdoptDefault(_playerShadeDarkness, 0.83f);
+                adopted += AdoptDefault(_playerShadeStep, 0.45f);
+                adopted += AdoptDefault(_playerSystemShadowLevel, -0.05f);
+                adopted += AdoptDefault(_shadeDarkness, 0.66f);
+                adopted += AdoptDefault(_atmosphereThickness, 0.7f);
+                adopted += AdoptDefault(_skyExposure, 1.2f);
+                adopted += AdoptDefault(_moonSize, 0.075f);
+                adopted += AdoptDefault(_twilightFalloff, 3f);
+                adopted += AdoptDefault(_twilightWidth, 18f);
+                adopted += AdoptDefault(_twilightWorldTint, 0.5f);
+                adopted += AdoptDefault(_canopyShadowGaps, 0.42f);
+                adopted += AdoptDefault(_sunShadowStrength, 0.65f);
+                adopted += AdoptDefault(_waterShadowOverlayStrength, 0.36f);
+                adopted += AdoptDefault(_seaSkyReflection, 0.68f);
+                adopted += AdoptDefault(_sunGlitterCoverage, 52f);
+                adopted += AdoptDefault(_sunGlitterSpread, 26f);
+                adopted += AdoptDefault(_sunGlitterStrength, 1f);
+                Logger.LogInfo("CONFIG 1.0.3 defaults adopted for " + adopted + " of 30 untouched entries; " +
+                    "theme=" + _seasonTheme.Value);
+                _configRevision.Value = 4;
+                changed = true;
+            }
+
             if (!changed)
                 return;
             Config.Save();
             Logger.LogInfo("PERFORMANCE/QUALITY migrated 1.0.0 defaults: shadowAtlas=" +
                 _shadowMapResolution.Value + " cascades=" + _shadowCascadeCount.Value +
                 " maxLocalLights=" + _maxLitLamps.Value + " cloudShadows=" + _cloudShadows.Value);
+        }
+
+        // Moves an entry to its current default only if it still holds the one it used to have.
+        private static int AdoptDefault(ConfigEntry<float> entry, float previousDefault)
+        {
+            if (entry == null || Mathf.Abs(entry.Value - previousDefault) > 0.0005f)
+                return 0;
+            entry.Value = (float)entry.DefaultValue;
+            return 1;
+        }
+
+        private static int AdoptDefault(ConfigEntry<string> entry, string previousDefault)
+        {
+            if (entry == null || !string.Equals((entry.Value ?? "").Trim(), previousDefault,
+                    StringComparison.OrdinalIgnoreCase))
+                return 0;
+            entry.Value = (string)entry.DefaultValue;
+            return 1;
         }
 
         private void OnDestroy()
@@ -1648,6 +1810,9 @@ namespace OnTogetherDayAndNight
             ClearLamps();
             RestoreCampfireEmission();
             RestoreDeviceScreenGlow();
+            RestoreSchoolGlassOrder();
+            ClearActivityVoices();
+            DestroyActivityClips();
             RestoreWaterMaterials();
             RestoreDecorMaterials();
             RestoreSeasonTheme();
@@ -1721,6 +1886,8 @@ namespace OnTogetherDayAndNight
             RestoreCampfireEmission();
             RestoreDeviceScreenGlow();
             RestoreNativeFeatureMaterials();
+            RestoreSchoolGlassOrder();
+            ClearActivityVoices();
             _weatherFogCaptured = false;
             _skyApplied = false;
             _skyRuntimeEnabled = false;
@@ -1793,7 +1960,11 @@ namespace OnTogetherDayAndNight
             UpdateLighthouse();
             RefreshNativeFeatureMaterials();
             UpdateDeviceScreenLights();
+            UpdateSchoolGlassOrder();
+            KeepWeatherOutOfSchool();
+            UpdateIndoorGreens();
             UpdateNatureAmbience();
+            UpdateActivitySounds();
             UpdateGusts();
             UpdateLeafSteps();
             UpdateGroundLeaves();
@@ -2395,6 +2566,14 @@ namespace OnTogetherDayAndNight
                 case "玩家书桌和图书馆桌面台灯的影响半径。": return language == 1
                     ? "The radius of the player-desk and library-table lamps."
                     : "プレイヤーの机と図書館のテーブルライトが届く半径です。";
+                case "学校天花板环形灯": return language == 1 ? "School Ceiling Ring Lights" : "学校の天井リングライト";
+                case "入夜或下雨时点亮学校室内天花板两道环带的白色底面，并在下方补上暖白照明。": return language == 1
+                    ? "Lights the white underside of the two ring bands on the school room's ceiling after dusk and in rain, with warm light beneath them."
+                    : "日暮れ後や雨の日に、学校の教室の天井にある二本のリングの白い下面を灯し、その下を暖かい光で照らします。";
+                case "学校环形灯亮度": return language == 1 ? "School Ring-Light Brightness" : "学校リングライトの明るさ";
+                case "教室照明的亮度倍率，不影响灯环本身的发光。调低是深夜自习的氛围，调高像白天的教室。": return language == 1
+                    ? "Brightness multiplier on the classroom's light; the glowing rings themselves are unaffected. Lower feels like studying late at night, higher like a classroom by day."
+                    : "教室の照明の明るさ倍率です。リング自体の光は変わりません。低くすると深夜の自習の雰囲気、高くすると昼間の教室のようになります。";
                 case "书桌台灯照明亮度": return language == 1 ? "Desk-Lamp Brightness" : "デスクライトの明るさ";
                 case "玩家书桌和图书馆桌面台灯在深夜的亮度。": return language == 1
                     ? "Brightness of the player-desk and library-table lamps at deep night."
@@ -2508,6 +2687,15 @@ namespace OnTogetherDayAndNight
                     return language == 1
                     ? "The occasional crow through an autumn day, in place of the summer cicadas. Needs a crow_call audio file in the audio folder."
                     : "秋の日中にときどき鳴くカラスの声で、夏の蝉に代わるものです。audio フォルダーに crow_call の音声ファイルが必要です。";
+                case "做事的声音": return language == 1 ? "Sounds of People at Work" : "作業の音";
+                case "身边的人做事的声音": return language == 1 ? "Hear People at Work" : "周りの人の作業音";
+                case "附近正在专注的人（包括你自己）会发出对应的小声音：翻书、打字、写字、编织、嗦面……只听得到离你最近的八个人。": return language == 1
+                    ? "Everyone focusing nearby, you included, makes the small sound of what they are doing: pages turning, typing, writing, knitting, slurping ramen... Only the eight nearest are heard."
+                    : "近くで集中している人（自分も含む）が、していることに合わせた小さな音を立てます：ページをめくる、タイピング、書き物、編み物、ラーメンをすする……聞こえるのは近い 8 人までです。";
+                case "做事声音音量": return language == 1 ? "Work Sound Volume" : "作業音の音量";
+                case "所有人做事声音的整体音量。": return language == 1
+                    ? "Overall volume of the sounds everyone makes while they focus."
+                    : "集中中の全員が立てる音の全体音量です。";
                 case "乌鸦叫声频率": return language == 1 ? "Crow Calls per Minute" : "カラスの鳴く頻度";
                 case "秋季白天每分钟平均响起几声乌鸦叫。0 表示关闭。": return language == 1
                     ? "Average crow calls per minute through an autumn day. 0 turns them off."
@@ -2683,6 +2871,10 @@ namespace OnTogetherDayAndNight
                 "玩家书桌和图书馆桌面台灯的影响半径。");
             MenuSlider(_deskLampIntensity, "书桌台灯照明亮度", 0f, 3f, 2,
                 "玩家书桌和图书馆桌面台灯在深夜的亮度。");
+            MenuToggle(_schoolRingLights, "学校天花板环形灯",
+                "入夜或下雨时点亮学校室内天花板两道环带的白色底面，并在下方补上暖白照明。");
+            MenuSlider(_schoolRingBrightness, "学校环形灯亮度", 0f, 2f, 2,
+                "教室照明的亮度倍率，不影响灯环本身的发光。调低是深夜自习的氛围，调高像白天的教室。");
             MenuToggle(_deviceScreensGlow, "手机、笔记本与游戏机屏幕微光",
                 "让手机、笔记本和手持游戏机的屏幕保持轻微可见；游戏机画面会缓慢变色并偶尔跳变。");
         }
@@ -2738,6 +2930,14 @@ namespace OnTogetherDayAndNight
                 "秋季白天偶尔响起的乌鸦叫声，取代夏季的蝉鸣。需要 audio 目录下的 crow_call 音频文件。");
             MenuSlider(_crowCallsPerMinute, "乌鸦叫声频率", 0f, 5f, 2,
                 "秋季白天每分钟平均响起几声乌鸦叫。0 表示关闭。");
+
+            if (ActivitySoundsReady)
+            {
+                MenuSection("做事的声音");
+                MenuToggle(_activitySoundsEnabled, "身边的人做事的声音",
+                    "附近正在专注的人（包括你自己）会发出对应的小声音：翻书、打字、写字、编织、嗦面……只听得到离你最近的八个人。");
+                MenuSlider(_activitySoundVolume, "做事声音音量", 0f, 1f, 2, "所有人做事声音的整体音量。");
+            }
         }
 
         private void DrawGradingConfigTab()
@@ -5586,9 +5786,11 @@ namespace OnTogetherDayAndNight
             if (autumn && strength > 0.001f)
                 recolored = ApplyAutumnMaterials(strength);
             int canopies = ApplyAutumnCanopies(autumn && strength > 0.001f, strength);
+            int indoorGreens = ApplyIndoorGreens(autumn && strength > 0.001f);
             int emitters = ApplyLeafFall(autumn);
 
             _appliedSeason = desired;
+            _seasonRoomsPending = false;
             int[] paletteCounts = new int[AutumnCanopyPalette.Length];
             for (int i = 0; i < _canopyClusters.Count; i++)
                 paletteCounts[_canopyClusters[i].Palette]++;
@@ -5597,6 +5799,7 @@ namespace OnTogetherDayAndNight
                 " ground=" + (_autumnGroundRecolor.Value ? "on" : "off") +
                 " materials=" + recolored + "/" + _seasonMaterials.Count +
                 " canopyBatches=" + canopies + " trees=" + _canopyClusters.Count +
+                " indoorGreens=" + indoorGreens +
                 " [gold=" + paletteCounts[0] + " amber=" + paletteCounts[1] +
                 " pumpkin=" + paletteCounts[2] + " scarlet=" + paletteCounts[3] + "]" +
                 " leafEmitters=" + emitters);
@@ -5803,8 +6006,20 @@ namespace OnTogetherDayAndNight
                 Vector4[] color1 = (Vector4[])state.OriginalColor1.Clone();
                 Vector4[] color2 = (Vector4[])state.OriginalColor2.Clone();
                 float[] threshold = (float[])state.OriginalThreshold1.Clone();
+                Vector4 summerBody;
+                bool haveBody = TryGetSummerCanopyBody(state.Batch.ToonInstanceMat, out summerBody);
                 for (int i = 0; i < count; i++)
                 {
+                    // A tree indoors keeps its summer cap. Its body cannot: that is the shared
+                    // band colour, brown for the whole island now, so the cap is run all the way
+                    // down instead and fades into the summer body colour at its foot.
+                    if (matrices != null && i < matrices.Length && IsInsideAnyRoom(matrices[i].GetColumn(3)))
+                    {
+                        if (haveBody)
+                            color2[i] = summerBody;
+                        threshold[i] = 0.02f;
+                        continue;
+                    }
                     int index = state.Cluster != null && i < state.Cluster.Length ? state.Cluster[i] : -1;
                     CanopyCluster cluster = index >= 0 && index < _canopyClusters.Count
                         ? _canopyClusters[index] : null;
@@ -5843,6 +6058,244 @@ namespace OnTogetherDayAndNight
                 applied++;
             }
             return applied;
+        }
+
+        // The canopy body colour as authored, captured with ToonWaveInstance by the recolour
+        // table. Material colours read back already linear, as the instance arrays are.
+        private bool TryGetSummerCanopyBody(Material material, out Vector4 body)
+        {
+            body = Vector4.zero;
+            for (int i = 0; material != null && i < _seasonMaterials.Count; i++)
+            {
+                SeasonMaterialState state = _seasonMaterials[i];
+                if (state == null || state.Material != material)
+                    continue;
+                for (int p = 0; p < state.PropertyNames.Length; p++)
+                {
+                    if (state.PropertyNames[p] != "_Color_3")
+                        continue;
+                    Color c = state.Originals[p];
+                    body = new Vector4(c.r, c.g, c.b, 1f);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // ---------------------------------------------------------------
+        // Indoor plants
+        // ---------------------------------------------------------------
+        // Indoors it stays summer: the greenhouse is warm and the school's planters are tended.
+        // Their plants share materials with the island's greenery, which autumn recolours, so
+        // the indoor renderers are handed copies of those materials in their summer colours.
+        // The school's round bushes are not drawn by their renderers at all but by the game's
+        // instancing, from one material shared with every bush outdoors: each indoor instance
+        // is shrunk to nothing there and its own renderer switched back on to draw it instead.
+        private int ApplyIndoorGreens(bool autumn)
+        {
+            RestoreIndoorGreens();
+            if (!autumn || (!_schoolRoomKnown && !_greenhouseKnown) || _seasonMaterials.Count == 0)
+                return 0;
+            for (int i = 0; i < _seasonMaterials.Count; i++)
+                if (_seasonMaterials[i] != null && _seasonMaterials[i].Material != null)
+                    _indoorGreenStates[_seasonMaterials[i].Material] = _seasonMaterials[i];
+
+            CircleBushPotInstancing[] planters = UnityEngine.Object.FindObjectsByType<CircleBushPotInstancing>(
+                FindObjectsSortMode.None);
+            for (int b = 0; b < planters.Length; b++)
+            {
+                CircleBushPotInstancing planter = planters[b];
+                if (planter == null || planter.Bushes == null || planter.BushPotBatches == null)
+                    continue;
+                Matrix4x4[] matrices = planter.BushPotBatches.MatricesBushes;
+                int count = matrices != null ? Mathf.Min(planter.BushPotBatches.Count, matrices.Length) : 0;
+                for (int i = 0; i < planter.Bushes.Count; i++)
+                {
+                    GameObject bush = planter.Bushes[i];
+                    MeshRenderer renderer = bush != null ? bush.GetComponent<MeshRenderer>() : null;
+                    if (renderer == null)
+                        continue;
+                    // By position: the game switched these renderers off, and a disabled
+                    // renderer's bounds are not to be trusted.
+                    Vector3 at = bush.transform.position;
+                    if (!IsBelowAnyCeiling(at + Vector3.up * 0.3f))
+                        continue;
+                    for (int m = 0; m < count; m++)
+                    {
+                        Vector3 position = matrices[m].GetColumn(3);
+                        if ((position - at).sqrMagnitude > 0.0025f)
+                            continue;
+                        IndoorBushState state = new IndoorBushState();
+                        state.Matrices = matrices;
+                        state.Index = m;
+                        state.Original = matrices[m];
+                        state.Renderer = renderer;
+                        state.WasEnabled = renderer.enabled;
+                        _indoorGreenBushes.Add(state);
+                        matrices[m] = Matrix4x4.TRS(position, Quaternion.identity, Vector3.zero);
+                        renderer.enabled = true;
+                        break;
+                    }
+                }
+            }
+
+            SwapIndoorGreenRenderers();
+            _nextIndoorGreenScan = Time.unscaledTime + IndoorGreenScanInterval;
+            if (_indoorGreenRenderers.Count > 0 || _indoorGreenBushes.Count > 0)
+                Logger.LogInfo("SEASON indoor plants kept green: renderers=" + _indoorGreenRenderers.Count +
+                    " instanced bushes=" + _indoorGreenBushes.Count + " materials=" + _indoorGreenCopies.Count);
+            return _indoorGreenRenderers.Count;
+        }
+
+        // The island is not all there at once: objects are streamed in and switched on and off
+        // by distance, so a plant can appear after the season was applied - still wearing the
+        // shared autumn material. Inactive renderers are included in every walk, and while the
+        // player is near a room the walk is repeated for newcomers.
+        private void UpdateIndoorGreens()
+        {
+            if (_indoorGreenStates.Count == 0 || _appliedSeason != 1 || Time.unscaledTime < _nextIndoorGreenScan)
+                return;
+            _nextIndoorGreenScan = Time.unscaledTime + IndoorGreenScanInterval;
+            Transform player = LocalPlayerTransform();
+            if (player == null)
+                return;
+            Vector3 at = player.position;
+            bool near = false;
+            if (_schoolRoomKnown)
+                near |= (new Vector2(at.x - _schoolRoomCentre.x, at.z - _schoolRoomCentre.z)).magnitude <
+                    _schoolRoomRadius + IndoorGreenScanRange;
+            if (_greenhouseKnown)
+                near |= (_greenhouseWorldBounds.ClosestPoint(at) - at).magnitude < IndoorGreenScanRange;
+            if (!near)
+                return;
+            int added = SwapIndoorGreenRenderers();
+            if (added > 0)
+                Logger.LogInfo("SEASON indoor plants kept green: +" + added + " renderers that appeared later (" +
+                    _indoorGreenRenderers.Count + " in all)");
+        }
+
+        private const float IndoorGreenScanInterval = 3f;
+        private const float IndoorGreenScanRange = 60f;
+
+        private int SwapIndoorGreenRenderers()
+        {
+            float shade = Mathf.Clamp(_shadeDarkness.Value, 0.3f, 1f);
+            Renderer[] renderers = UnityEngine.Object.FindObjectsByType<Renderer>(
+                FindObjectsInactive.Include, FindObjectsSortMode.None);
+            int added = 0;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (!(renderer is MeshRenderer) || !renderer.enabled || _indoorGreenRenderers.ContainsKey(renderer) ||
+                    _indoorGreenRejected.Contains(renderer) || IsLookCareTransform(renderer.transform))
+                    continue;
+                // Anything turned down once is never looked at again: neither its materials nor
+                // where it stands change, and reading sharedMaterials allocates.
+                _indoorGreenRejected.Add(renderer);
+                Material[] materials = renderer.sharedMaterials;
+                Material[] swapped = null;
+                for (int m = 0; m < materials.Length; m++)
+                {
+                    SeasonMaterialState state;
+                    if (materials[m] == null || !_indoorGreenStates.TryGetValue(materials[m], out state))
+                        continue;
+                    if (swapped == null)
+                    {
+                        // Only now, since almost nothing on the island matches the materials.
+                        if (!IsIndoorRenderer(renderer))
+                            break;
+                        swapped = (Material[])materials.Clone();
+                    }
+                    swapped[m] = IndoorSummerCopy(state, shade);
+                }
+                if (swapped == null)
+                    continue;
+                _indoorGreenRejected.Remove(renderer);
+                _indoorGreenRenderers[renderer] = materials;
+                renderer.sharedMaterials = swapped;
+                added++;
+            }
+            return added;
+        }
+
+        // Wholly inside a room: the school's roof garden shares the ceiling's renderer and
+        // reaches above it, and stays autumnal with the rest of the outdoors.
+        private bool IsIndoorRenderer(Renderer renderer)
+        {
+            Bounds bounds = RendererWorldBounds(renderer);
+            Vector3 centre = bounds.center;
+            return IsBelowAnyCeiling(centre) && IsInsideAnyRoom(new Vector3(centre.x, bounds.max.y, centre.z));
+        }
+
+        private Material IndoorSummerCopy(SeasonMaterialState state, float shade)
+        {
+            Material copy;
+            if (_indoorGreenCopies.TryGetValue(state.Material, out copy) && copy != null)
+                return copy;
+            copy = new Material(state.Material);
+            // Not "Name (...)": the recolour table would take that for the original.
+            copy.name = "LookCare Indoor " + state.Material.name;
+            for (int p = 0; p < state.PropertyIds.Length; p++)
+                copy.SetColor(state.PropertyIds[p], state.Originals[p]);
+            // The toon shade bands were derived from the autumn colour; derive them again.
+            if (_toonShading.Value)
+            {
+                ToonMaterial toon = new ToonMaterial();
+                toon.Material = copy;
+                toon.Has1st = copy.HasProperty("_1st_ShadeColor");
+                toon.Has2nd = copy.HasProperty("_2nd_ShadeColor");
+                if (toon.Has1st)
+                    toon.Orig1st = copy.GetColor("_1st_ShadeColor");
+                if (toon.Has2nd)
+                    toon.Orig2nd = copy.GetColor("_2nd_ShadeColor");
+                ApplyToonMaterial(toon, shade);
+            }
+            _indoorGreenCopies[state.Material] = copy;
+            return copy;
+        }
+
+        // An inactive object's renderer has no bounds worth reading, so they are worked out from
+        // its mesh. (A statically batched one shares one combined mesh; its pivot has to do.)
+        private static Bounds RendererWorldBounds(Renderer renderer)
+        {
+            if (renderer.gameObject.activeInHierarchy)
+                return renderer.bounds;
+            MeshFilter filter = renderer.GetComponent<MeshFilter>();
+            Mesh mesh = filter != null ? filter.sharedMesh : null;
+            Transform transform = renderer.transform;
+            if (mesh == null || renderer.isPartOfStaticBatch)
+                return new Bounds(transform.position, Vector3.zero);
+            Bounds local = mesh.bounds;
+            Bounds world = new Bounds(transform.TransformPoint(local.center), Vector3.zero);
+            for (int corner = 0; corner < 8; corner++)
+                world.Encapsulate(transform.TransformPoint(new Vector3(
+                    (corner & 1) == 0 ? local.min.x : local.max.x,
+                    (corner & 2) == 0 ? local.min.y : local.max.y,
+                    (corner & 4) == 0 ? local.min.z : local.max.z)));
+            return world;
+        }
+
+        private void RestoreIndoorGreens()
+        {
+            _indoorGreenStates.Clear();
+            _indoorGreenRejected.Clear();
+            foreach (KeyValuePair<Renderer, Material[]> pair in _indoorGreenRenderers)
+                if (pair.Key != null)
+                    pair.Key.sharedMaterials = pair.Value;
+            _indoorGreenRenderers.Clear();
+            for (int i = 0; i < _indoorGreenBushes.Count; i++)
+            {
+                IndoorBushState state = _indoorGreenBushes[i];
+                if (state.Matrices != null && state.Index < state.Matrices.Length)
+                    state.Matrices[state.Index] = state.Original;
+                if (state.Renderer != null)
+                    state.Renderer.enabled = state.WasEnabled;
+            }
+            _indoorGreenBushes.Clear();
+            foreach (Material copy in _indoorGreenCopies.Values)
+                if (copy != null)
+                    Destroy(copy);
+            _indoorGreenCopies.Clear();
         }
 
         // Greedy horizontal grouping across every batch at once, because one tree can mix discs
@@ -5984,6 +6437,8 @@ namespace OnTogetherDayAndNight
         // so a scene that genuinely has neither (the menu, a small area) stops being rescanned.
         private bool SeasonNeedsRescan()
         {
+            if (_seasonRoomsPending)
+                return true;
             if (_seasonRescanAttempts >= 12)
                 return false;
             if (_appliedSeason != (IsAutumnTheme() ? 1 : 0))
@@ -6377,6 +6832,7 @@ namespace OnTogetherDayAndNight
         {
             RestoreSeasonMaterials();
             ApplyAutumnCanopies(false, 0f);
+            RestoreIndoorGreens();
             RestoreLeafFall();
             ClearGroundLeaves();
             _appliedSeason = -1;
@@ -6474,6 +6930,8 @@ namespace OnTogetherDayAndNight
                 return 0;
 
             List<CanopyCluster> ordered = new List<CanopyCluster>(_canopyClusters);
+            // Indoor trees are kept green and would only shed into the rain culling.
+            ordered.RemoveAll(c => IsInsideAnyRoom(c.Centre));
             ordered.Sort(delegate(CanopyCluster left, CanopyCluster right)
             {
                 return right.Members.CompareTo(left.Members);
@@ -6635,6 +7093,497 @@ namespace OnTogetherDayAndNight
         // ---------------------------------------------------------------
         // Gusts
         // ---------------------------------------------------------------
+        // ---------------------------------------------------------------
+        // The sound of people at work
+        // ---------------------------------------------------------------
+        // Everyone focusing nearby makes the small sound of what they are doing. What each person
+        // is doing comes from their animator: the focus pose is the one thing about it the game
+        // shares with other players (a NetworkAnimator carries "AnimState"; the focus category they
+        // picked is never sent, only whether they are focusing at all). The clip playing names the
+        // pose exactly; when the animator gives no clip, the state number is looked up in the
+        // game's own focus tables instead. The sounds are synthesised - see ActivitySynth.
+        private sealed class ActivityVoice
+        {
+            public PlayerAnimationController Player;
+            public Animator Animator;
+            public PlayerFocusController Focus;
+            public GameObject Holder;
+            public AudioSource Source;
+            public ActivityPattern Pattern;
+            public float NextEventAt;
+            public int BurstLeft;
+            public float NextNoteAt;
+            public float PendingAccentAt = -1f;
+            public float Distance;
+        }
+        private readonly Dictionary<PlayerAnimationController, ActivityVoice> _activityVoices =
+            new Dictionary<PlayerAnimationController, ActivityVoice>();
+        private readonly Dictionary<string, AudioClip[]> _activityClips = new Dictionary<string, AudioClip[]>();
+        private Dictionary<int, string> _activityStateMap;
+        private readonly List<AnimatorClipInfo> _activityClipInfo = new List<AnimatorClipInfo>();
+        private readonly List<ActivityVoice> _activityCandidates = new List<ActivityVoice>();
+        private readonly HashSet<string> _activityLogged = new HashSet<string>();
+        private readonly System.Random _activityRandom = new System.Random();
+        private float _nextActivityScan;
+        private static FieldInfo _playerAnimatorField;
+        private static AnimationCurve _activityRolloff;
+        // Only the nearest few are heard: the school room often holds twenty people, and twenty
+        // people each making a sound is noise, not a room.
+        private const int ActivityVoiceLimit = 8;
+        private const float ActivityHearingRange = 14f;
+        // Off for now: the synthesised sounds are not yet convincing enough to ship. With this
+        // false the feature binds no config entries (so nothing appears in anyone's config file),
+        // shows nothing in the menu and never runs; everything else is left in place for later.
+        private static readonly bool ActivitySoundsReady = false;
+        // The game's ConstData.StateAnimParam, hashed here rather than read from there: that
+        // field is filled in by the game's own start-up code and would read 0 before it has run.
+        private static readonly int AnimStateParameter = Animator.StringToHash("AnimState");
+        // AudioClip.SetData(float[], int), bound explicitly for the same reason as the particle
+        // accessors above: Unity 6 added a ReadOnlySpan overload the legacy compiler cannot see past.
+        // Bound on first use rather than in a static initialiser: a failure there would take the
+        // whole plugin down with it, where here it only silences this one feature.
+        private static Func<AudioClip, float[], int, bool> _setClipSamples;
+        private static bool _setClipSamplesTried;
+
+        private bool SetClipSamples(AudioClip clip, float[] data, int offset)
+        {
+            if (!_setClipSamplesTried)
+            {
+                _setClipSamplesTried = true;
+                try
+                {
+                    MethodInfo method = typeof(AudioClip).GetMethod("SetData", new Type[] { typeof(float[]), typeof(int) });
+                    if (method != null)
+                        _setClipSamples = (Func<AudioClip, float[], int, bool>)Delegate.CreateDelegate(
+                            typeof(Func<AudioClip, float[], int, bool>), method);
+                }
+                catch (Exception error)
+                {
+                    Logger.LogWarning("ACTIVITY sounds unavailable: AudioClip.SetData could not be bound (" +
+                        error.Message + ")");
+                }
+            }
+            return _setClipSamples != null && _setClipSamples(clip, data, offset);
+        }
+
+        // Tokens in the player animator's clip names, most specific first. "" is a pose that makes
+        // no sound of its own (listening to music).
+        private static readonly string[][] ActivityClipTokens =
+        {
+            new[] { "Listen", "" },
+            new[] { "DM_Book", "dm" }, new[] { "Play_Player0", "dnd" },
+            new[] { "READ_Kindle", "ereader" }, new[] { "Manga", "manga" },
+            new[] { "Reading", "page" }, new[] { "READ_", "page" },
+            new[] { "Dactilo", "typewriter" }, new[] { "TypeFast", "typefast" },
+            new[] { "Browsing", "browse" }, new[] { "WRITE_Typing", "typing" }, new[] { "Laptop", "typing" },
+            new[] { "Skimming", "skim" }, new[] { "WRITE_Notebook", "pencil" },
+            new[] { "Watercolor", "watercolor" }, new[] { "Painting", "brush" },
+            new[] { "LifeDrawing", "sketch" }, new[] { "Draw", "sketch" },
+            new[] { "Knitting", "knit" }, new[] { "Croch", "crochet" },
+            new[] { "Scrolling", "phone" }, new[] { "Phone", "phone" },
+            new[] { "Console", "buttons" }, new[] { "Gameboy", "buttons" }, new[] { "GameDeck", "buttons" },
+            new[] { "Ramen", "ramen" }, new[] { "Latte", "sip" }, new[] { "Boba", "boba" },
+            new[] { "Coconut", "straw" }, new[] { "Bento", "bento" }, new[] { "Watermelon", "watermelon" },
+            new[] { "Marshmallow", "marshmallow" },
+            new[] { "Ironing", "iron" }, new[] { "Vacuum", "vacuum" }, new[] { "Sweep", "sweep" },
+            new[] { "Dumbbell", "dumbbell" }, new[] { "JumpingRope", "jumprope" }, new[] { "EXERCISE_Jump", "jumprope" },
+            new[] { "SitUps", "situps" }, new[] { "CircleCrunch", "situps" }, new[] { "Exercise_Dance", "dance" },
+            new[] { "SleepOnTable", "sleep" }, new[] { "SleepMed", "meditate" }, new[] { "MEDITATE", "meditate" },
+            new[] { "Sleep", "sleep" },
+        };
+
+        private void UpdateActivitySounds()
+        {
+            if (_activitySoundsEnabled == null || !_activitySoundsEnabled.Value || !_worldSceneReady)
+            {
+                if (_activityVoices.Count > 0)
+                    ClearActivityVoices();
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (now >= _nextActivityScan)
+            {
+                _nextActivityScan = now + 1f;
+                ScanActivityPlayers(now);
+            }
+            float volume = Mathf.Clamp01(_activitySoundVolume.Value);
+            foreach (ActivityVoice voice in _activityVoices.Values)
+                PlayActivityVoice(voice, now, volume);
+        }
+
+        // Once a second: who is nearby, what each of them is doing, and which eight are heard.
+        private void ScanActivityPlayers(float now)
+        {
+            if (_activityStateMap == null)
+                BuildActivityStateMap();
+            Camera camera = _worldCamera != null ? _worldCamera : Camera.main;
+            if (camera == null)
+                return;
+            Vector3 ear = camera.transform.position;
+            if (_playerAnimatorField == null)
+                _playerAnimatorField = typeof(PlayerAnimationController).GetField("_animator",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+
+            _activityCandidates.Clear();
+            PlayerAnimationController[] players = UnityEngine.Object.FindObjectsByType<PlayerAnimationController>(
+                FindObjectsSortMode.None);
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerAnimationController player = players[i];
+                if (player == null || !player.isActiveAndEnabled)
+                    continue;
+                float distance = Vector3.Distance(ear, player.transform.position);
+                if (distance > ActivityHearingRange)
+                    continue;
+                ActivityVoice voice;
+                if (!_activityVoices.TryGetValue(player, out voice))
+                {
+                    voice = new ActivityVoice();
+                    voice.Player = player;
+                    voice.Animator = _playerAnimatorField != null
+                        ? _playerAnimatorField.GetValue(player) as Animator : null;
+                    if (voice.Animator == null)
+                        voice.Animator = player.GetComponentInChildren<Animator>();
+                    voice.Focus = player.GetComponentInParent<PlayerFocusController>();
+                    if (voice.Focus == null)
+                        voice.Focus = player.GetComponentInChildren<PlayerFocusController>();
+                }
+                voice.Distance = distance;
+                ActivityPattern pattern = ActivityFor(voice);
+                if (pattern == null)
+                    continue;
+                if (pattern != voice.Pattern)
+                    StartActivity(voice, pattern, now);
+                _activityCandidates.Add(voice);
+            }
+
+            // The nearest eight keep (or get) a voice; everyone else goes quiet.
+            _activityCandidates.Sort(delegate(ActivityVoice a, ActivityVoice b)
+            {
+                return a.Distance.CompareTo(b.Distance);
+            });
+            HashSet<PlayerAnimationController> heard = new HashSet<PlayerAnimationController>();
+            for (int i = 0; i < _activityCandidates.Count && i < ActivityVoiceLimit; i++)
+            {
+                ActivityVoice voice = _activityCandidates[i];
+                heard.Add(voice.Player);
+                if (!_activityVoices.ContainsKey(voice.Player))
+                    _activityVoices.Add(voice.Player, voice);
+                if (voice.Source == null)
+                    CreateActivitySource(voice);
+            }
+            List<PlayerAnimationController> gone = new List<PlayerAnimationController>();
+            foreach (KeyValuePair<PlayerAnimationController, ActivityVoice> pair in _activityVoices)
+                if (pair.Key == null || !heard.Contains(pair.Key))
+                    gone.Add(pair.Key);
+            for (int i = 0; i < gone.Count; i++)
+            {
+                ActivityVoice voice = _activityVoices[gone[i]];
+                if (voice.Holder != null)
+                    Destroy(voice.Holder);
+                _activityVoices.Remove(gone[i]);
+            }
+        }
+
+        // What this person is doing, as a pattern - or null for nothing worth a sound.
+        private ActivityPattern ActivityFor(ActivityVoice voice)
+        {
+            if (voice.Animator == null || (voice.Focus != null && !voice.Focus.IsFocus))
+                return null;
+            string id = null;
+            string clipName = null;
+            _activityClipInfo.Clear();
+            voice.Animator.GetCurrentAnimatorClipInfo(0, _activityClipInfo);
+            float weight = 0f;
+            for (int i = 0; i < _activityClipInfo.Count; i++)
+            {
+                if (_activityClipInfo[i].clip != null && _activityClipInfo[i].weight > weight)
+                {
+                    weight = _activityClipInfo[i].weight;
+                    clipName = _activityClipInfo[i].clip.name;
+                }
+            }
+            if (clipName != null)
+                id = ActivityForClip(clipName);
+            int state = voice.Animator.GetInteger(AnimStateParameter);
+            if (id == null && _activityStateMap != null)
+                _activityStateMap.TryGetValue(state, out id);
+            if (id == null)
+            {
+                // Focusing, but nothing here knows the pose: worth knowing about, once.
+                string key = "?" + (clipName ?? "#" + state);
+                if (_activityLogged.Add(key))
+                    Logger.LogInfo("ACTIVITY unrecognised focus pose clip=" + (clipName ?? "<none>") +
+                        " state=" + state);
+                return null;
+            }
+            if (id.Length == 0)
+                return null;
+            if (_activityLogged.Add(id))
+                Logger.LogInfo("ACTIVITY first heard " + id + " (clip=" + (clipName ?? "<none>") +
+                    " state=" + state + ")");
+            return ActivitySynth.FindPattern(id);
+        }
+
+        private static string ActivityForClip(string clipName)
+        {
+            for (int i = 0; i < ActivityClipTokens.Length; i++)
+                if (clipName.IndexOf(ActivityClipTokens[i][0], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return ActivityClipTokens[i][1];
+            return null;
+        }
+
+        // The game's focus tables, read the other way round: each pose number it can play, and the
+        // prop and focus category that go with it. Covers the free-standing poses (GameSettings, on
+        // land and in the water) and every seat that has its own list (FocusAreaSettings).
+        private void BuildActivityStateMap()
+        {
+            _activityStateMap = new Dictionary<int, string>();
+            GameSettings settings = null;
+            try
+            {
+                settings = ScriptableSingleton<GameSettings>.I;
+            }
+            catch (Exception error)
+            {
+                Logger.LogWarning("ACTIVITY focus tables unavailable: " + error.Message);
+            }
+            if (settings != null)
+            {
+                AddActivityStates(ReadPrivateList<FocusType>(settings, "_focusTypes"),
+                    ReadPrivateList<int>(settings, "_animationStates"), ReadPrivateList<PropType>(settings, "_propTypes"));
+                AddActivityStates(ReadPrivateList<FocusType>(settings, "_focusTypesWater"),
+                    ReadPrivateList<int>(settings, "_animationStatesWater"),
+                    ReadPrivateList<PropType>(settings, "_propTypesWater"));
+            }
+            FocusAreaSettings[] areas = Resources.FindObjectsOfTypeAll<FocusAreaSettings>();
+            for (int i = 0; i < areas.Length; i++)
+                if (areas[i] != null)
+                    AddActivityStates(areas[i].FocusTypes, areas[i].AnimationStates, areas[i].PropTypes);
+            Logger.LogInfo("ACTIVITY focus poses mapped=" + _activityStateMap.Count + " from GameSettings + " +
+                areas.Length + " seat table(s)");
+        }
+
+        private void AddActivityStates(List<FocusType> focus, List<int> states, List<PropType> props)
+        {
+            if (focus == null || states == null || props == null)
+                return;
+            int n = Mathf.Min(focus.Count, Mathf.Min(states.Count, props.Count));
+            for (int i = 0; i < n; i++)
+            {
+                string id = ActivityForProp(focus[i], props[i]);
+                if (id != null && !_activityStateMap.ContainsKey(states[i]))
+                    _activityStateMap.Add(states[i], id);
+            }
+        }
+
+        private static List<T> ReadPrivateList<T>(object owner, string field)
+        {
+            FieldInfo info = owner.GetType().GetField(field,
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            return info != null ? info.GetValue(owner) as List<T> : null;
+        }
+
+        // The prop in the pose says what it is; a pose with no prop falls back on its category.
+        private static string ActivityForProp(FocusType focus, PropType prop)
+        {
+            switch (prop)
+            {
+                case PropType.Book: case PropType.WaterBook: return "page";
+                case PropType.Manga: case PropType.WaterManga: return "manga";
+                case PropType.Reader: case PropType.WaterReader: return "ereader";
+                case PropType.Laptop: case PropType.LaptopGround: case PropType.GroundLaptopS:
+                case PropType.FloaterLaptop: return "typing";
+                case PropType.BedLaptop: case PropType.LaptopBrowsing: return "browse";
+                case PropType.TypeFast2: return "typefast";
+                case PropType.Dactilo: return "typewriter";
+                case PropType.Notebook: case PropType.WaterNoteBook: return "pencil";
+                case PropType.Skiming: return "skim";
+                case PropType.CharSheetR: case PropType.CharSheetL: return "dnd";
+                case PropType.Easle: return "brush";
+                case PropType.Watercolor: return "watercolor";
+                case PropType.DrawingMiniCanvas: return "sketch";
+                case PropType.Knit: return "knit";
+                case PropType.Crochet: return "crochet";
+                case PropType.Cellphone: case PropType.CellphoneBrowse: case PropType.WaterPhone:
+                case PropType.Tablet: return "phone";
+                case PropType.Console: case PropType.GameDeck: return "buttons";
+                case PropType.Latte: return "sip";
+                case PropType.Ramen: return "ramen";
+                case PropType.Coconut: return "straw";
+                case PropType.Watermelon: return "watermelon";
+                case PropType.Bento: return "bento";
+                case PropType.Marshmallow: return "marshmallow";
+                case PropType.Sweep: return "sweep";
+                case PropType.VacuumCleaner: return "vacuum";
+                case PropType.Iron: return "iron";
+                case PropType.Dumbells: return "dumbbell";
+                case PropType.Rope: return "jumprope";
+                case PropType.Treadmill: return "treadmill";
+                case PropType.Sleep: case PropType.SleepDesk: return "sleep";
+                case PropType.Headphones: case PropType.Fishing: return "";
+            }
+            switch (focus)
+            {
+                case FocusType.Meditate: return "meditate";
+                case FocusType.Exercise: return "situps";
+                case FocusType.Read: return "page";
+                case FocusType.Write: return "pencil";
+                case FocusType.Eat: return "boba";
+                case FocusType.Connect: return "phone";
+                case FocusType.Listen: return "";
+            }
+            return null;
+        }
+
+        private void StartActivity(ActivityVoice voice, ActivityPattern pattern, float now)
+        {
+            voice.Pattern = pattern;
+            voice.BurstLeft = 0;
+            voice.PendingAccentAt = -1f;
+            // Not straight away, and not in step with anyone who started at the same moment.
+            voice.NextEventAt = now + (float)(_activityRandom.NextDouble() * Mathf.Min(3f, pattern.GapMax + 0.5f));
+            if (voice.Source != null && voice.Source.loop)
+            {
+                voice.Source.Stop();
+                voice.Source.loop = false;
+                voice.Source.clip = null;
+            }
+        }
+
+        // A 3D source on the person, a little above their feet, so the sound comes from them and
+        // fades with distance. Gone by fourteen metres, rather than the default rolloff's long tail.
+        private void CreateActivitySource(ActivityVoice voice)
+        {
+            if (_activityRolloff == null)
+                _activityRolloff = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(0.1f, 0.82f),
+                    new Keyframe(0.25f, 0.45f), new Keyframe(0.5f, 0.15f), new Keyframe(1f, 0f));
+            GameObject holder = new GameObject("LookCare Activity Voice");
+            holder.transform.position = voice.Player.transform.position + Vector3.up * 1f;
+            holder.transform.SetParent(voice.Player.transform, true);
+            AudioSource source = holder.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+            source.spatialBlend = 1f;
+            source.rolloffMode = AudioRolloffMode.Custom;
+            source.SetCustomCurve(AudioSourceCurveType.CustomRolloff, _activityRolloff);
+            source.minDistance = 1f;
+            source.maxDistance = ActivityHearingRange;
+            source.dopplerLevel = 0f;
+            source.spread = 60f;
+            // Low priority: when the game runs short of voices, these are the first to give way.
+            source.priority = 200;
+            voice.Holder = holder;
+            voice.Source = source;
+        }
+
+        // The pattern's rules, run live: a burst of the main sound a step apart, a pause after it
+        // counted from the end of the last clip, and now and then the accent a moment later. Loops
+        // (the vacuum, the treadmill) simply run while the pose lasts.
+        private void PlayActivityVoice(ActivityVoice voice, float now, float volume)
+        {
+            ActivityPattern pattern = voice.Pattern;
+            AudioSource source = voice.Source;
+            if (pattern == null || source == null)
+                return;
+            if (pattern.Loop != null)
+            {
+                AudioClip[] loops = GetActivityClips(pattern.Loop);
+                if (loops.Length == 0)
+                    return;
+                if (source.clip != loops[0])
+                {
+                    source.clip = loops[0];
+                    source.loop = true;
+                }
+                source.volume = pattern.Gain * volume;
+                if (!source.isPlaying)
+                {
+                    source.time = (float)_activityRandom.NextDouble() * loops[0].length * 0.9f;
+                    source.Play();
+                }
+                return;
+            }
+            source.volume = 1f;
+            if (voice.BurstLeft == 0 && now >= voice.NextEventAt)
+            {
+                voice.BurstLeft = _activityRandom.Next(pattern.BurstMin, pattern.BurstMax + 1);
+                voice.NextNoteAt = now;
+            }
+            if (voice.BurstLeft > 0 && now >= voice.NextNoteAt)
+            {
+                AudioClip[] clips = GetActivityClips(pattern.Main);
+                if (clips.Length == 0)
+                {
+                    voice.BurstLeft = 0;
+                    return;
+                }
+                AudioClip clip = clips[_activityRandom.Next(clips.Length)];
+                source.PlayOneShot(clip, pattern.Gain * volume * Mathf.Lerp(0.8f, 1f, (float)_activityRandom.NextDouble()));
+                voice.BurstLeft--;
+                if (voice.BurstLeft > 0)
+                {
+                    voice.NextNoteAt = now + Mathf.Lerp(pattern.StepMin, pattern.StepMax, (float)_activityRandom.NextDouble());
+                }
+                else
+                {
+                    float after = now + clip.length;
+                    if (pattern.Accent != null && _activityRandom.NextDouble() < pattern.AccentChance)
+                    {
+                        voice.PendingAccentAt = after + Mathf.Lerp(pattern.AccentDelayMin, pattern.AccentDelayMax,
+                            (float)_activityRandom.NextDouble());
+                        after = voice.PendingAccentAt;
+                    }
+                    voice.NextEventAt = after + Mathf.Lerp(pattern.GapMin, pattern.GapMax, (float)_activityRandom.NextDouble());
+                }
+            }
+            if (voice.PendingAccentAt > 0f && now >= voice.PendingAccentAt)
+            {
+                voice.PendingAccentAt = -1f;
+                AudioClip[] accents = GetActivityClips(pattern.Accent);
+                if (accents.Length > 0)
+                    source.PlayOneShot(accents[_activityRandom.Next(accents.Length)], pattern.Gain * volume);
+            }
+        }
+
+        // Rendered the first time a sound is needed and kept for the session.
+        private AudioClip[] GetActivityClips(string set)
+        {
+            AudioClip[] clips;
+            if (set == null)
+                return new AudioClip[0];
+            if (_activityClips.TryGetValue(set, out clips))
+                return clips;
+            List<float[]> rendered = ActivitySynth.Render(set);
+            clips = new AudioClip[rendered.Count];
+            for (int i = 0; i < rendered.Count; i++)
+            {
+                AudioClip clip = AudioClip.Create("LookCare Activity " + set + " " + i, rendered[i].Length, 1,
+                    ActivitySynth.Rate, false);
+                SetClipSamples(clip, rendered[i], 0);
+                clips[i] = clip;
+            }
+            _activityClips[set] = clips;
+            return clips;
+        }
+
+        private void ClearActivityVoices()
+        {
+            foreach (ActivityVoice voice in _activityVoices.Values)
+                if (voice.Holder != null)
+                    Destroy(voice.Holder);
+            _activityVoices.Clear();
+            _activityCandidates.Clear();
+        }
+
+        private void DestroyActivityClips()
+        {
+            foreach (AudioClip[] clips in _activityClips.Values)
+                for (int i = 0; i < clips.Length; i++)
+                    if (clips[i] != null)
+                        Destroy(clips[i]);
+            _activityClips.Clear();
+        }
+
         // A crow every so often through an autumn day, in place of the cicadas.
         private void UpdateCrowCalls(float worldWeight)
         {
@@ -7189,6 +8138,10 @@ namespace OnTogetherDayAndNight
                 if (leaf.LiftedAt < 0f) continue;
                 float age = now - leaf.LiftedAt;
                 if (age > 5.5f) { _groundLeaves.RemoveAt(i); _groundLeafDirty = true; continue; }
+                // A gust carries these through anything; one that reaches the school glass is gone.
+                // (One lifted off the school's own roof is above the ceiling, and flies as normal.)
+                if (IsBelowAnyCeiling(leaf.Position + leaf.Drift))
+                { _groundLeaves.RemoveAt(i); _groundLeafDirty = true; continue; }
                 Vector3 crosswind = Vector3.Cross(Vector3.up, _gustDirection);
                 // DriftFactor is the leaf itself: a dry one is carried further and faster than
                 // the sodden one next to it, and the two swing across the wind out of step. One
@@ -7310,6 +8263,10 @@ namespace OnTogetherDayAndNight
                 waterSurface.y > hit.point.y + 0.01f) return false;
             // A leaf does not stay on a cliff or a wall.
             if (hit.normal.y < 0.55f)
+                return false;
+            // Nor on the school room's floor: a crown standing close enough to the building can
+            // put the start of this ray under its roof. (On the roof is fine.)
+            if (IsBelowAnyCeiling(hit.point))
                 return false;
             // Overlapping crowns must not scatter one tree's palette beneath its neighbour.
             if (NearestClusterPalette(hit.point) != cluster.Palette)
@@ -8920,11 +9877,1008 @@ namespace OnTogetherDayAndNight
                 }
             }
 
-            int added = campfires + paperLanterns + libraryDeskLamps + playerDeskLamps + sunLamps;
+            int schoolRingLights = _schoolRingLights.Value ? AddSchoolRingLights(sceneRenderers) : 0;
+
+            int added = campfires + paperLanterns + libraryDeskLamps + playerDeskLamps + sunLamps +
+                schoolRingLights;
             if (added > 0)
                 Logger.LogInfo("SCENE FEATURE LIGHTS campfires=" + campfires + " paper-lanterns=" +
                     paperLanterns + " library-desk-lamps=" + libraryDeskLamps + " player-desk-lamps=" +
-                    playerDeskLamps + " play-tower-suns=" + sunLamps);
+                    playerDeskLamps + " play-tower-suns=" + sunLamps + " school-ring=" + schoolRingLights);
+        }
+
+        // The school room's ceiling carries two concentric ring bands (MD_SchoolRoof Light), each
+        // with a blue side and a white underside. The underside is its own submesh and every one of
+        // its faces points straight down, which makes it the natural emitting surface. The build
+        // ships no emissive shader variant (see the campfire), so that submesh is drawn a second
+        // time on URP Unlit, and the light it would cast comes from downward spot lights.
+        //
+        // Spots, not points. The bands sit barely half a metre under a flat ceiling, and a point
+        // light that close puts fifty times more light on the patch of ceiling directly above it
+        // than on the ceiling a few metres off: a bright blob over every lamp, which is exactly
+        // where the room's real light source - the downward-facing band - is not. A spot aimed
+        // straight down with a near-hemispherical cone lights the whole room below it and never
+        // reaches the ceiling, which is what a cove with only downward faces actually does.
+        private int AddSchoolRingLights(Renderer[] renderers)
+        {
+            int lights = 0;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer ring = renderers[i];
+                if (ring == null || ring.gameObject.name != "MD_SchoolRoof Light" ||
+                    IsLookCareTransform(ring.transform))
+                    continue;
+                if (!TryClaimSceneFeatureLight(ring.transform))
+                    continue;
+                SchoolRingGlowState glow = AddSchoolRingGlow(ring);
+                if (glow != null)
+                    AddSchoolCeilingWash(ring, glow);
+
+                // Placed from the bands' own bounds rather than hard-coded coordinates. The inner
+                // band hangs lowest, so the bounds' floor is its underside; the outer band's
+                // underside sits one band-height below the bounds' top.
+                const float bandHeight = 0.175f;
+                Bounds bounds = ring.bounds;
+                Vector3 centre = bounds.center;
+                float radius = Mathf.Min(bounds.extents.x, bounds.extents.z);
+                float innerUnderside = bounds.min.y;
+                float outerUnderside = bounds.max.y - bandHeight;
+                Color warm = new Color(1f, 0.93f, 0.80f, 1f);
+                float brightness = Mathf.Clamp(_schoolRingBrightness.Value, 0f, 2f);
+
+                // A wide fill from the middle of the inner band: it is what reaches the far
+                // corners, since each outer lamp mostly lights its own side of the room.
+                MakeDownlight(AddSpecialLight(ring.transform, "LookCare School Ring Light",
+                    new Vector3(centre.x, innerUnderside - 0.05f, centre.z),
+                    warm, 13f, 0f, 3.2f * brightness, reserveBudget: false));
+                lights++;
+                // Four under the outer band, on the ring itself, rather than more in the middle:
+                // the seats of this room are all around its edge. Laid out on the band's own axes
+                // so they sit square to the room however the building was placed.
+                Vector3 across = ring.transform.right;
+                across.y = 0f;
+                if (across.sqrMagnitude < 0.01f)
+                    across = Vector3.right;
+                across.Normalize();
+                Vector3 along = Vector3.Cross(across, Vector3.up);
+                for (int k = 0; k < 4; k++)
+                {
+                    float angle = (k + 0.5f) * (Mathf.PI * 0.5f);
+                    Vector3 offset = (across * Mathf.Cos(angle) + along * Mathf.Sin(angle)) * (radius * 0.96f);
+                    MakeDownlight(AddSpecialLight(ring.transform, "LookCare School Ring Light",
+                        new Vector3(centre.x + offset.x, outerUnderside - 0.05f, centre.z + offset.z),
+                        // A little more than before: the room's edge now sits in the cone's soft
+                        // edge instead of well inside it.
+                        warm, 13f, 0f, 4.2f * brightness, reserveBudget: false));
+                    lights++;
+                }
+                Logger.LogInfo("SCHOOL RING downlights=" + 5 + " centre=" + centre.ToString("F2") +
+                    " radius=" + radius.ToString("F2") + " undersides inner=" + innerUnderside.ToString("F2") +
+                    " outer=" + outerUnderside.ToString("F2") + " brightness=" + brightness.ToString("F2"));
+            }
+            return lights;
+        }
+
+        // Straight down, 65 degrees either side of vertical. That still reaches the floor at the
+        // windows and the seats along them, but not the cove the ceiling curves down into at the
+        // room's edge. The cove drops below the lamps' own height near the glass, so a wider cone
+        // (it was 170) catches it at 70-80 degrees - and the room's Toon shader steps its lighting
+        // hard, so a grazing light on that low-poly curve lights some facets and not their
+        // neighbours: the torn, jagged shading over the cove with the lights on.
+        private static void MakeDownlight(Light light)
+        {
+            if (light == null)
+                return;
+            light.type = LightType.Spot;
+            light.spotAngle = 130f;
+            light.innerSpotAngle = 100f;
+            light.transform.rotation = Quaternion.LookRotation(Vector3.down, Vector3.forward);
+        }
+
+        private SchoolRingGlowState AddSchoolRingGlow(Renderer ring)
+        {
+            MeshFilter sourceFilter = ring.GetComponent<MeshFilter>();
+            Material[] original = ring.sharedMaterials;
+            if (sourceFilter == null || sourceFilter.sharedMesh == null || original.Length < 2)
+            {
+                Logger.LogWarning("SCHOOL RING glow skipped: expected two submeshes, found " +
+                    original.Length + " material(s).");
+                return null;
+            }
+            Shader shader = Shader.Find("Universal Render Pipeline/Unlit");
+            if (shader == null)
+            {
+                Logger.LogWarning("SCHOOL RING glow unavailable: Universal Render Pipeline/Unlit was not loaded.");
+                return null;
+            }
+            Mesh mesh = sourceFilter.sharedMesh;
+            int glowIndex = FindDownwardSubmesh(mesh, 1);
+            string names = "";
+            for (int m = 0; m < original.Length; m++)
+                names += (m > 0 ? ", " : "") + "[" + m + "] " + (original[m] != null
+                    ? original[m].name + " (" + (original[m].shader != null ? original[m].shader.name : "?") +
+                      ", queue " + original[m].renderQueue + ")"
+                    : "null");
+            Logger.LogInfo("SCHOOL RING materials " + names + "; glowing submesh " + glowIndex +
+                (mesh.isReadable ? " (checked against normals)" : " (mesh not readable, level-data index)"));
+
+            SchoolRingGlowState state = new SchoolRingGlowState();
+            state.Glow = CreateSchoolRingMaterial(shader, "LookCare School Ring Glow");
+            state.Hidden = CreateSchoolRingMaterial(shader, "LookCare School Ring Hidden Submesh");
+            Material[] materials = new Material[original.Length];
+            for (int m = 0; m < materials.Length; m++)
+                materials[m] = m == glowIndex ? state.Glow : state.Hidden;
+
+            GameObject overlay = new GameObject("LookCare School Ring Glow");
+            overlay.layer = ring.gameObject.layer;
+            overlay.transform.SetParent(ring.transform, false);
+            // A centimetre below the band, so it wins the depth test against the white face it
+            // covers for anyone looking up at it.
+            overlay.transform.position -= new Vector3(0f, 0.01f, 0f);
+            overlay.AddComponent<MeshFilter>().sharedMesh = mesh;
+            MeshRenderer renderer = overlay.AddComponent<MeshRenderer>();
+            renderer.sharedMaterials = materials;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            renderer.lightProbeUsage = LightProbeUsage.Off;
+            renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            JoinSourceLod(ring, renderer);
+            state.Overlay = overlay;
+            // Owned by the lamp system: ClearLamps destroys it with every other lamp holder.
+            _lampHolders.Add(overlay);
+            _schoolRingGlows.Add(state);
+            UpdateSchoolRingGlow();
+            return state;
+        }
+
+        // The light a lit room throws back onto its own ceiling. The downlights leave the ceiling
+        // alone on purpose (see AddSchoolRingLights), and without this it would sit as dark as the
+        // night outside above a brightly lit floor. What really lights a ceiling like this one is
+        // the floor bouncing light back up: soft, strongest over the middle of the room, gone by
+        // the windows.
+        //
+        // It is drawn, not lit. The ceiling's own surface cannot be touched: it shares a submesh
+        // with the eaves outside the glass, and its material is the island's rock palette. So a
+        // thin sheet is laid just under it instead, with the fall-off in its vertex colours.
+        //
+        // Only under the flat middle of the ceiling. The first version followed the whole ceiling
+        // down the cove to the windows by raycasting it point by point, and out there the rays
+        // land on different surfaces - the cove, the head of the window band - so its triangles
+        // bridged between them and cut through the geometry in patches. The flat middle is one
+        // height, so it is found by probing outward until the roof drops away, and the sheet is a
+        // flat disc that cannot cut into anything. The cove staying darker than the flat ceiling is
+        // what a real cove does anyway.
+        private void AddSchoolCeilingWash(Renderer ring, SchoolRingGlowState state)
+        {
+            Shader shader = Shader.Find("Sprites/Default");
+            if (shader == null)
+                return;
+            Transform interior = ring.transform;
+            while (interior != null && interior.gameObject.name != "School Interior")
+                interior = interior.parent;
+            Transform roofTransform = interior != null ? interior.Find("M_School Top_Gate") : null;
+            Collider roof = roofTransform != null ? roofTransform.GetComponent<Collider>() : null;
+
+            Bounds bounds = ring.bounds;
+            Vector3 centre = bounds.center;
+            float glassRadius = MeasureSchoolGlassRadius(interior, centre);
+            // Rays start a little above the floor (the inner band's underside is 3.4 m up) and
+            // pass through the bands, which have no collider, and any furniture on the way.
+            float rayStart = bounds.min.y - 3.0f;
+
+            // The flat ceiling's height, from the middle of the room and a few points round it in
+            // case something there is in the way.
+            float flatHeight = float.NaN;
+            for (int attempt = 0; attempt < 5 && float.IsNaN(flatHeight); attempt++)
+            {
+                float a = attempt * (Mathf.PI * 0.5f);
+                float d = attempt == 0 ? 0f : 0.8f;
+                Vector3 hit;
+                if (TryHitCeiling(roof, new Vector3(centre.x + Mathf.Cos(a) * d, rayStart,
+                        centre.z + Mathf.Sin(a) * d), out hit))
+                    flatHeight = hit.y;
+            }
+            if (float.IsNaN(flatHeight))
+            {
+                Logger.LogWarning("SCHOOL CEILING wash skipped: no ray reached the roof (" +
+                    (roof != null ? roof.name : "no roof collider") + ").");
+                return;
+            }
+            // Walk outward along sixteen spokes until the ceiling falls away from that height or
+            // stops answering; the nearest such point anywhere bounds the disc.
+            float flatRadius = glassRadius;
+            for (int s = 0; s < 16; s++)
+            {
+                float a = s * (Mathf.PI * 2f / 16f);
+                for (float d = 0.3f; d < flatRadius; d += 0.15f)
+                {
+                    Vector3 hit;
+                    bool found = TryHitCeiling(roof, new Vector3(centre.x + Mathf.Cos(a) * d, rayStart,
+                        centre.z + Mathf.Sin(a) * d), out hit);
+                    if (!found || hit.y < flatHeight - 0.05f)
+                    {
+                        flatRadius = d - 0.15f;
+                        break;
+                    }
+                }
+            }
+            float reach = flatRadius - 0.1f;
+            if (reach < 1f)
+            {
+                Logger.LogWarning("SCHOOL CEILING wash skipped: flat ceiling only " +
+                    flatRadius.ToString("F2") + " m across.");
+                return;
+            }
+
+            const int spokes = 48;
+            const int rings = 16;
+            List<Vector3> vertices = new List<Vector3>((spokes * rings) + 1);
+            List<Color> colors = new List<Color>((spokes * rings) + 1);
+            List<int> triangles = new List<int>(spokes * rings * 6);
+            for (int r = 0; r <= rings; r++)
+            {
+                float radius = reach * r / rings;
+                int around = r == 0 ? 1 : spokes;
+                for (int s = 0; s < around; s++)
+                {
+                    float angle = s * (Mathf.PI * 2f / spokes);
+                    Vector3 point = new Vector3(centre.x + Mathf.Cos(angle) * radius, flatHeight,
+                        centre.z + Mathf.Sin(angle) * radius);
+                    vertices.Add(ring.transform.InverseTransformPoint(point));
+                    // Full strength over the middle, easing out to nothing where the cove begins.
+                    float fade = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.4f, 1f, radius / reach));
+                    colors.Add(new Color(1f, 0.95f, 0.88f, fade));
+                }
+            }
+            for (int s = 0; s < spokes; s++)
+            {
+                int next = (s + 1) % spokes;
+                triangles.Add(0);
+                triangles.Add(1 + next);
+                triangles.Add(1 + s);
+            }
+            for (int r = 1; r < rings; r++)
+            {
+                int inner = 1 + (r - 1) * spokes;
+                int outer = 1 + r * spokes;
+                for (int s = 0; s < spokes; s++)
+                {
+                    int next = (s + 1) % spokes;
+                    triangles.Add(inner + s);
+                    triangles.Add(inner + next);
+                    triangles.Add(outer + next);
+                    triangles.Add(inner + s);
+                    triangles.Add(outer + next);
+                    triangles.Add(outer + s);
+                }
+            }
+
+            Mesh mesh = new Mesh();
+            mesh.name = "LookCare School Ceiling Wash";
+            mesh.SetVertices(vertices);
+            mesh.SetColors(colors);
+            mesh.SetTriangles(triangles, 0);
+            mesh.RecalculateBounds();
+
+            Material material = new Material(shader);
+            material.name = "LookCare School Ceiling Wash";
+            material.renderQueue = _schoolGlowQueue;
+            material.color = new Color(1f, 1f, 1f, 0f);
+
+            GameObject wash = new GameObject("LookCare School Ceiling Wash");
+            wash.layer = ring.gameObject.layer;
+            wash.transform.SetParent(ring.transform, false);
+            wash.AddComponent<MeshFilter>().sharedMesh = mesh;
+            MeshRenderer renderer = wash.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = material;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            renderer.lightProbeUsage = LightProbeUsage.Off;
+            renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
+            JoinSourceLod(ring, renderer);
+            _lampHolders.Add(wash);
+
+            state.Wash = wash;
+            state.WashMesh = mesh;
+            state.WashMaterial = material;
+            // How far toward warm white the ceiling is lifted at deep night, at the middle.
+            state.WashStrength = Mathf.Min(0.6f, 0.32f * Mathf.Clamp(_schoolRingBrightness.Value, 0f, 2f));
+            UpdateSchoolRingGlow();
+            Logger.LogInfo("SCHOOL CEILING wash flat disc radius=" + reach.ToString("F2") + " at y=" +
+                flatHeight.ToString("F2") + " glassRadius=" + glassRadius.ToString("F2") + " strength=" +
+                state.WashStrength.ToString("F2"));
+        }
+
+        // The ceiling above one column of the room: the lowest hit on the roof's own collider,
+        // pulled a centimetre and a half back into the room so it wins the depth test. Hits on
+        // anything else - a shelf, a lamp, a player - are passed over.
+        private static bool TryHitCeiling(Collider roof, Vector3 origin, out Vector3 point)
+        {
+            point = origin;
+            if (roof == null)
+                return false;
+            RaycastHit[] hits = Physics.RaycastAll(origin, Vector3.up, 8f, ~0, QueryTriggerInteraction.Ignore);
+            float best = float.MaxValue;
+            for (int i = 0; i < hits.Length; i++)
+            {
+                if (hits[i].collider != roof || hits[i].distance >= best || hits[i].normal.y > -0.2f)
+                    continue;
+                best = hits[i].distance;
+                point = hits[i].point + hits[i].normal * 0.015f;
+            }
+            return best < float.MaxValue;
+        }
+
+        // The window panes stand in a circle round the room, so their average distance from the
+        // ceiling's centre is the radius of the glass.
+        private static float MeasureSchoolGlassRadius(Transform interior, Vector3 centre)
+        {
+            if (interior == null)
+                return 9.2f;
+            Renderer[] renderers = interior.GetComponentsInChildren<Renderer>(true);
+            float sum = 0f;
+            int count = 0;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (renderers[i] == null || renderers[i].gameObject.name != "M_School_Glass")
+                    continue;
+                Vector3 c = renderers[i].bounds.center;
+                sum += Mathf.Sqrt((c.x - centre.x) * (c.x - centre.x) + (c.z - centre.z) * (c.z - centre.z));
+                count++;
+            }
+            return count >= 8 ? sum / count : 9.2f;
+        }
+
+        // The submesh whose faces all point down - the white underside of the bands. A mesh shipped
+        // without read access cannot be inspected and falls back to what the level data shows:
+        // submesh 1, 128 faces, every one of them facing straight down.
+        private static int FindDownwardSubmesh(Mesh mesh, int fallback)
+        {
+            if (mesh == null || !mesh.isReadable || mesh.subMeshCount < 2)
+                return fallback;
+            Vector3[] normals = mesh.normals;
+            if (normals == null || normals.Length == 0)
+                return fallback;
+            int best = fallback;
+            float bestShare = 0f;
+            for (int s = 0; s < mesh.subMeshCount; s++)
+            {
+                int[] indices = mesh.GetIndices(s);
+                if (indices == null || indices.Length == 0)
+                    continue;
+                int down = 0;
+                for (int i = 0; i < indices.Length; i++)
+                    if (indices[i] < normals.Length && normals[indices[i]].y < -0.7f)
+                        down++;
+                float share = down / (float)indices.Length;
+                if (share > bestShare)
+                {
+                    bestShare = share;
+                    best = s;
+                }
+            }
+            return bestShare >= 0.9f ? best : fallback;
+        }
+
+        // The room sits under an LODGroup. An overlay outside it would go on glowing after the room
+        // itself had been culled at a distance, a lit ring floating in the air; so it joins the
+        // band's own LOD level and appears and disappears with it.
+        private static void JoinSourceLod(Renderer source, Renderer overlay)
+        {
+            LODGroup group = source.GetComponentInParent<LODGroup>();
+            if (group == null)
+                return;
+            LOD[] lods = group.GetLODs();
+            for (int i = 0; i < lods.Length; i++)
+            {
+                Renderer[] members = lods[i].renderers;
+                if (members == null || Array.IndexOf(members, source) < 0)
+                    continue;
+                // Drop overlays from earlier applies that have since been destroyed, so a session
+                // of menu changes does not keep growing the game's LOD list.
+                List<Renderer> kept = new List<Renderer>(members.Length + 1);
+                for (int m = 0; m < members.Length; m++)
+                    if (members[m] != null)
+                        kept.Add(members[m]);
+                kept.Add(overlay);
+                lods[i].renderers = kept.ToArray();
+                group.SetLODs(lods);
+                return;
+            }
+        }
+
+        // Alpha-blended so the glow fades in with the lamps instead of snapping on. Its queue is
+        // kept below the window glass (UpdateSchoolGlassOrder), which is what lets the glass tint it
+        // like the rest of the room when it is seen from outside.
+        private Material CreateSchoolRingMaterial(Shader shader, string name)
+        {
+            Material material = new Material(shader);
+            material.name = name;
+            material.renderQueue = _schoolGlowQueue;
+            SetMaterialFloat(material, "_Surface", 1f);
+            SetMaterialFloat(material, "_Blend", 0f);
+            SetMaterialFloat(material, "_SrcBlend", 5f); // SrcAlpha
+            SetMaterialFloat(material, "_DstBlend", 10f); // OneMinusSrcAlpha
+            SetMaterialFloat(material, "_ZWrite", 0f);
+            SetMaterialFloat(material, "_Cull", 0f);
+            material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            material.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+            PreserveDestinationAlpha(material);
+            SetMaterialColor(material, "_BaseColor", new Color(0f, 0f, 0f, 0f));
+            SetMaterialColor(material, "_Color", new Color(0f, 0f, 0f, 0f));
+            return material;
+        }
+
+        private void UpdateSchoolRingGlow()
+        {
+            if (_schoolRingGlows.Count == 0)
+                return;
+            // Same schedule as every other lamp on the island: in through dusk, half-on in rain.
+            float weight = _lampWeight;
+            Color color = new Color(1f, 0.95f, 0.86f, weight);
+            for (int i = _schoolRingGlows.Count - 1; i >= 0; i--)
+            {
+                SchoolRingGlowState state = _schoolRingGlows[i];
+                if (state == null || state.Overlay == null || state.Glow == null)
+                {
+                    _schoolRingGlows.RemoveAt(i);
+                    continue;
+                }
+                bool lit = weight > 0.01f;
+                if (state.Overlay.activeSelf != lit)
+                    state.Overlay.SetActive(lit);
+                SetMaterialColor(state.Glow, "_BaseColor", color);
+                SetMaterialColor(state.Glow, "_Color", color);
+                state.Glow.renderQueue = _schoolGlowQueue;
+                if (state.Hidden != null)
+                    state.Hidden.renderQueue = _schoolGlowQueue;
+                if (state.Wash != null && state.WashMaterial != null)
+                {
+                    bool washed = lit && state.WashStrength > 0.001f;
+                    if (state.Wash.activeSelf != washed)
+                        state.Wash.SetActive(washed);
+                    state.WashMaterial.color = new Color(1f, 1f, 1f, state.WashStrength * weight);
+                    state.WashMaterial.renderQueue = _schoolGlowQueue;
+                }
+            }
+        }
+
+        // The overlay objects themselves are lamp holders and go with ClearLamps; only the two
+        // materials each one made are this list's to destroy.
+        private void DestroySchoolRingGlows()
+        {
+            for (int i = 0; i < _schoolRingGlows.Count; i++)
+            {
+                SchoolRingGlowState state = _schoolRingGlows[i];
+                if (state == null)
+                    continue;
+                if (state.Glow != null)
+                    Destroy(state.Glow);
+                if (state.Hidden != null)
+                    Destroy(state.Hidden);
+                if (state.WashMaterial != null)
+                    Destroy(state.WashMaterial);
+                if (state.WashMesh != null)
+                    Destroy(state.WashMesh);
+            }
+            _schoolRingGlows.Clear();
+        }
+
+        // ---------------------------------------------------------------
+        // School window glass
+        // ---------------------------------------------------------------
+        // The school room is walled in tinted glass. Everything this plugin draws late in the
+        // transparent queue - the leaves at 3200, the lamp halos at 3201, the sea's shadow layer
+        // and sun path - composites after that glass, and so is seen through it untinted: bright
+        // orange leaves pasted over a grey window. From inside the room the glass is always the
+        // nearest transparent surface to the camera, so while the camera is inside, the glass is
+        // moved to the end of the transparent queue, and it goes back the moment the camera
+        // leaves. Outside, it keeps its own queue, so a leaf falling past the window stays in
+        // front of it.
+        private void UpdateSchoolGlassOrder()
+        {
+            if (!_worldSceneReady)
+                return;
+            float now = Time.unscaledTime;
+            if (now >= _nextSchoolScan)
+            {
+                _nextSchoolScan = now + (_schoolRingRenderer != null ? 30f : 5f);
+                ScanSchoolInterior();
+            }
+            if (now >= _nextGreenhouseScan)
+            {
+                _nextGreenhouseScan = now + (_greenhouseKnown ? 30f : 5f);
+                ScanGreenhouse();
+            }
+            if (_schoolRingRenderer == null || _schoolGlassRenderers.Count == 0)
+            {
+                if (_schoolCameraInside)
+                    SetSchoolGlassInside(false);
+                return;
+            }
+            Camera camera = _worldCamera != null ? _worldCamera : Camera.main;
+            if (camera == null)
+                return;
+            Bounds ring = _schoolRingRenderer.bounds;
+            Vector3 eye = camera.transform.position;
+            float dx = eye.x - ring.center.x;
+            float dz = eye.z - ring.center.z;
+            // Hysteresis, so a camera resting right on the glass line does not flip every frame.
+            float edge = _schoolGlassRadius + (_schoolCameraInside ? 0.15f : -0.35f);
+            // The inner band's underside is 3.4 m above the floor, so this spans floor to ceiling.
+            bool inside = dx * dx + dz * dz < edge * edge &&
+                eye.y > ring.min.y - 4.2f && eye.y < ring.max.y + 0.4f;
+            // Re-assert now and then as well: the game's own window-tint manager may swap materials.
+            if (inside != _schoolCameraInside || now >= _nextSchoolGlassAssert)
+                SetSchoolGlassInside(inside);
+        }
+
+        private void ScanSchoolInterior()
+        {
+            if (_schoolRingRenderer != null)
+            {
+                _schoolGlassRenderers.RemoveAll(r => r == null);
+                return;
+            }
+            Renderer[] renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None);
+            Renderer ring = null;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (renderers[i] != null && renderers[i].gameObject.name == "MD_SchoolRoof Light" &&
+                    !IsLookCareTransform(renderers[i].transform))
+                {
+                    ring = renderers[i];
+                    break;
+                }
+            }
+            if (ring == null)
+                return;
+            Transform root = ring.transform;
+            while (root.parent != null && root.gameObject.name != "PR_School")
+                root = root.parent;
+
+            _schoolGlassRenderers.Clear();
+            HashSet<Material> glassMaterials = new HashSet<Material>();
+            Bounds ringBounds = ring.bounds;
+            int lowestQueue = int.MaxValue;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (renderer == null || !renderer.transform.IsChildOf(root) ||
+                    IsLookCareTransform(renderer.transform) ||
+                    renderer.gameObject.name.IndexOf("glass", StringComparison.OrdinalIgnoreCase) < 0)
+                    continue;
+                Material[] materials = renderer.sharedMaterials;
+                bool transparent = false;
+                for (int m = 0; m < materials.Length; m++)
+                {
+                    Material material = materials[m];
+                    if (material == null || material.renderQueue <= 2500 ||
+                        material.renderQueue >= SchoolGlassInsideQueue)
+                        continue;
+                    transparent = true;
+                    glassMaterials.Add(material);
+                    lowestQueue = Mathf.Min(lowestQueue, material.renderQueue);
+                }
+                if (!transparent)
+                    continue;
+                _schoolGlassRenderers.Add(renderer);
+            }
+            _schoolRingRenderer = ring;
+            Transform interior = ring.transform;
+            while (interior != null && interior.gameObject.name != "School Interior")
+                interior = interior.parent;
+            _schoolGlassRadius = MeasureSchoolGlassRadius(interior, ringBounds.center);
+            DefineSchoolRoom(interior, ringBounds);
+            _schoolGlowQueue = lowestQueue == int.MaxValue
+                ? SchoolGlowFallbackQueue : Mathf.Clamp(lowestQueue - 1, 2501, 2999);
+            UpdateSchoolRingGlow();
+
+            // Whether the glass material is shared with other buildings matters for what moving its
+            // queue touches, so count its users outside the school - one pass over the scene.
+            Dictionary<Material, int> elsewhere = new Dictionary<Material, int>();
+            foreach (Material material in glassMaterials)
+                elsewhere[material] = 0;
+            for (int i = 0; i < renderers.Length && glassMaterials.Count > 0; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (renderer == null || renderer.transform.IsChildOf(root))
+                    continue;
+                Material[] materials = renderer.sharedMaterials;
+                for (int m = 0; m < materials.Length; m++)
+                    if (materials[m] != null && glassMaterials.Contains(materials[m]))
+                        elsewhere[materials[m]]++;
+            }
+            string summary = "";
+            foreach (Material material in glassMaterials)
+                summary += " | " + material.name + " (" + (material.shader != null ? material.shader.name : "?") +
+                    ", queue " + material.renderQueue + ", also on " + elsewhere[material] +
+                    " renderer(s) outside the school)";
+            string tint = "not found";
+            GameObject tintObject = GameObject.Find("SchoolWindowTint");
+            if (tintObject != null)
+            {
+                Component[] components = tintObject.GetComponents<Component>();
+                tint = "";
+                for (int i = 0; i < components.Length; i++)
+                    if (components[i] != null)
+                        tint += (tint.Length > 0 ? ", " : "") + components[i].GetType().Name;
+            }
+            Logger.LogInfo("SCHOOL GLASS renderers=" + _schoolGlassRenderers.Count + " radius=" +
+                _schoolGlassRadius.ToString("F2") + " glowQueue=" + _schoolGlowQueue + summary +
+                " | SchoolWindowTint: " + tint);
+        }
+
+        // The room as a volume, measured from the room's own objects. Its top is the ceiling, not
+        // the roof collider's top: over the middle of the room the roof and the ceiling are one
+        // surface, and only a rim round the edge stands a metre higher. Topping the volume at that
+        // rim would make leaves vanish a metre above the roof they are visibly falling onto.
+        private void DefineSchoolRoom(Transform interior, Bounds ring)
+        {
+            float floor = ring.min.y - 3.38f;          // the inner band's underside is 3.38 m up
+            float ceiling = ring.max.y + 0.06f;        // the outer band's top sits 6 cm under it
+            if (interior != null)
+            {
+                Transform floorTransform = interior.Find("MD_SchoolInterior/MD_School_Floor");
+                Renderer floorRenderer = floorTransform != null ? floorTransform.GetComponent<Renderer>() : null;
+                if (floorRenderer != null)
+                    floor = floorRenderer.bounds.max.y;
+                Transform roofTransform = interior.Find("M_School Top_Gate");
+                Collider roof = roofTransform != null ? roofTransform.GetComponent<Collider>() : null;
+                Vector3 hit;
+                if (TryHitCeiling(roof, new Vector3(ring.center.x, ring.min.y - 3.0f, ring.center.z), out hit))
+                    ceiling = hit.y;
+            }
+            _schoolRoomCentre = ring.center;
+            // A hand's breadth outside the glass, so a leaf is gone just before it would touch it.
+            _schoolRoomRadius = _schoolGlassRadius + 0.12f;
+            _schoolRoomFloor = floor;
+            _schoolRoomCeiling = ceiling;
+            _schoolRoomBounds = new Bounds(
+                new Vector3(ring.center.x, (floor + ceiling) * 0.5f, ring.center.z),
+                new Vector3(_schoolRoomRadius * 2f, ceiling - floor + 1.5f, _schoolRoomRadius * 2f));
+            _schoolRoomKnown = true;
+            Logger.LogInfo("SCHOOL ROOM centre=" + ring.center.ToString("F2") + " radius=" +
+                _schoolRoomRadius.ToString("F2") + " floor=" + floor.ToString("F2") + " ceiling=" +
+                ceiling.ToString("F2"));
+            _seasonRoomsPending = _appliedSeason == 1;
+        }
+
+        // For things passing through: in the room, or at the roof's own surface on the way in.
+        private bool IsInsideSchoolRoom(Vector3 point)
+        {
+            return IsWithinSchoolRoom(point, _schoolRoomCeiling + 0.15f);
+        }
+
+        // For things coming to rest - a leaf settling, a splash - which the roof itself is a
+        // perfectly good place for: only strictly below the ceiling counts.
+        private bool IsBelowSchoolCeiling(Vector3 point)
+        {
+            return IsWithinSchoolRoom(point, _schoolRoomCeiling - 0.2f);
+        }
+
+        private bool IsWithinSchoolRoom(Vector3 point, float top)
+        {
+            if (!_schoolRoomKnown || point.y < _schoolRoomFloor - 0.5f || point.y > top)
+                return false;
+            float dx = point.x - _schoolRoomCentre.x;
+            float dz = point.z - _schoolRoomCentre.z;
+            return dx * dx + dz * dz < _schoolRoomRadius * _schoolRoomRadius;
+        }
+
+        private bool IsInsideAnyRoom(Vector3 point)
+        {
+            return IsInsideSchoolRoom(point) || IsWithinGreenhouse(point, 0.15f);
+        }
+
+        private bool IsBelowAnyCeiling(Vector3 point)
+        {
+            return IsBelowSchoolCeiling(point) || IsWithinGreenhouse(point, -0.2f);
+        }
+
+        // The greenhouse is found by its building, not by PR_GreenHouse: that object also holds
+        // the garden round it, trees and all. The building is an octagon under a pitched roof, so
+        // neither its box nor a flat top will do: a grid over its box, turned with the building,
+        // is cast down onto the building's own collider once. Where a ray meets roof is inside,
+        // and that is the roof's height there; where it meets nothing is outside. From that, each
+        // sample's distance to the nearest sample on the other side gives how far inside the
+        // walls a point stands.
+        private void ScanGreenhouse()
+        {
+            if (_greenhouseKnown && _greenhouseFrame != null)
+                return;
+            _greenhouseKnown = false;
+            GameObject found = GameObject.Find("MD_Greenhouse_Buiding_Base");
+            if (found == null || IsLookCareTransform(found.transform))
+                return;
+            MeshCollider collider = found.GetComponent<MeshCollider>();
+            // The collider's mesh, not the MeshFilter's: static batching swaps the latter for
+            // one combined mesh in world space.
+            Mesh mesh = collider != null ? collider.sharedMesh : null;
+            Bounds local = mesh != null && mesh.name.IndexOf("Combined", StringComparison.Ordinal) < 0
+                ? mesh.bounds : new Bounds(new Vector3(0f, 2f, -0.3f), new Vector3(7.6f, 4f, 8.2f));
+            // A margin all round, so the grid's outer ring is certainly outdoors.
+            local.Expand(new Vector3(0.8f, 0f, 0.8f));
+            Transform frame = found.transform;
+            _greenhouseFrame = frame;
+            _greenhouseLocal = local;
+            _greenhouseWorldToLocal = frame.worldToLocalMatrix;
+
+            int n = GreenhouseRoofSamples;
+            float[] roof = new float[n * n];
+            bool[] covered = new bool[n * n];
+            int measured = 0;
+            float lowest = float.MaxValue, highest = float.MinValue;
+            for (int iz = 0; iz < n; iz++)
+            {
+                for (int ix = 0; ix < n; ix++)
+                {
+                    float x = Mathf.Lerp(local.min.x, local.max.x, ix / (float)(n - 1));
+                    float z = Mathf.Lerp(local.min.z, local.max.z, iz / (float)(n - 1));
+                    int i = iz * n + ix;
+                    roof[i] = local.max.y;
+                    RaycastHit hit;
+                    Vector3 origin = frame.TransformPoint(new Vector3(x, local.max.y + 2f, z));
+                    // Only a hit in the upper half is roof; lower down it is the floor, seen
+                    // through a gap in the frame.
+                    if (collider == null || !collider.Raycast(new Ray(origin, Vector3.down), out hit, local.size.y + 4f))
+                        continue;
+                    float y = frame.InverseTransformPoint(hit.point).y;
+                    if (y <= local.min.y + local.size.y * 0.5f)
+                        continue;
+                    roof[i] = y;
+                    covered[i] = true;
+                    measured++;
+                    lowest = Mathf.Min(lowest, y);
+                    highest = Mathf.Max(highest, y);
+                }
+            }
+            // No collider to measure: fall back to the box, all of it indoors.
+            if (measured == 0)
+            {
+                for (int i = 0; i < covered.Length; i++)
+                    covered[i] = true;
+                lowest = highest = local.max.y;
+            }
+
+            // Signed distance to the wall at each sample: positive inside, negative outside. The
+            // wall lies somewhere between two samples, so half a step is taken off either way.
+            float stepX = local.size.x / (n - 1), stepZ = local.size.z / (n - 1);
+            float half = 0.5f * Mathf.Min(stepX, stepZ);
+            float[] depth = new float[n * n];
+            for (int i = 0; i < depth.Length; i++)
+            {
+                float nearest = float.MaxValue;
+                for (int j = 0; j < depth.Length; j++)
+                {
+                    if (covered[j] == covered[i])
+                        continue;
+                    float dx = (j % n - i % n) * stepX, dz = (j / n - i / n) * stepZ;
+                    nearest = Mathf.Min(nearest, dx * dx + dz * dz);
+                }
+                float distance = nearest == float.MaxValue ? local.size.x : Mathf.Sqrt(nearest) - half;
+                depth[i] = covered[i] ? Mathf.Max(0f, distance) : -Mathf.Max(0f, distance);
+            }
+            _greenhouseRoof = roof;
+            _greenhouseCovered = covered;
+            _greenhouseDepth = depth;
+
+            Bounds world = new Bounds(frame.TransformPoint(local.center), Vector3.zero);
+            for (int corner = 0; corner < 8; corner++)
+                world.Encapsulate(frame.TransformPoint(new Vector3(
+                    (corner & 1) == 0 ? local.min.x : local.max.x,
+                    (corner & 2) == 0 ? local.min.y : local.max.y + 0.5f,
+                    (corner & 4) == 0 ? local.min.z : local.max.z)));
+            _greenhouseWorldBounds = world;
+            _greenhouseKnown = true;
+            float deepest = 0f;
+            for (int i = 0; i < depth.Length; i++)
+                deepest = Mathf.Max(deepest, depth[i]);
+            Logger.LogInfo("GREENHOUSE ROOM centre=" + world.center.ToString("F2") + " grid=" +
+                local.size.ToString("F2") + " roof " + lowest.ToString("F2") + "-" + highest.ToString("F2") +
+                " (" + measured + "/" + roof.Length + " samples under the roof, deepest " +
+                deepest.ToString("F2") + " m from a wall)" + (mesh == null ? " [fallback box]" : ""));
+            _seasonRoomsPending = _appliedSeason == 1;
+        }
+
+        private bool IsWithinGreenhouse(Vector3 point, float roofMargin)
+        {
+            float depth, roof;
+            return GreenhouseLocate(point, out depth, out roof) && depth > 0f && point.y < roof + roofMargin;
+        }
+
+        // Where a world point stands relative to the greenhouse: how far inside its walls
+        // (negative outside) and the world height of the roof above it. False when the point is
+        // nowhere near, or below the floor.
+        private bool GreenhouseLocate(Vector3 point, out float depth, out float roofY)
+        {
+            depth = -1f;
+            roofY = float.MinValue;
+            if (!_greenhouseKnown || !_greenhouseWorldBounds.Contains(point))
+                return false;
+            if (_greenhouseFrame == null)
+            {
+                _greenhouseKnown = false;
+                return false;
+            }
+            Vector3 local = _greenhouseWorldToLocal.MultiplyPoint3x4(point);
+            Bounds box = _greenhouseLocal;
+            if (local.x < box.min.x || local.x > box.max.x || local.z < box.min.z || local.z > box.max.z ||
+                local.y < box.min.y - 0.5f)
+                return false;
+            int n = GreenhouseRoofSamples;
+            int last = n - 1;
+            float fx = Mathf.Clamp01(Mathf.InverseLerp(box.min.x, box.max.x, local.x)) * last;
+            float fz = Mathf.Clamp01(Mathf.InverseLerp(box.min.z, box.max.z, local.z)) * last;
+            int x0 = Mathf.Min((int)fx, last - 1);
+            int z0 = Mathf.Min((int)fz, last - 1);
+            float tx = fx - x0, tz = fz - z0;
+            int a = z0 * n + x0, b = a + 1, c = a + n, d = c + 1;
+            float wa = (1f - tx) * (1f - tz), wb = tx * (1f - tz), wc = (1f - tx) * tz, wd = tx * tz;
+            depth = _greenhouseDepth[a] * wa + _greenhouseDepth[b] * wb + _greenhouseDepth[c] * wc +
+                _greenhouseDepth[d] * wd;
+            // The roof height is blended over the samples that are under it only; outside ones
+            // carry no height.
+            float weight = 0f, height = 0f;
+            if (_greenhouseCovered[a]) { weight += wa; height += _greenhouseRoof[a] * wa; }
+            if (_greenhouseCovered[b]) { weight += wb; height += _greenhouseRoof[b] * wb; }
+            if (_greenhouseCovered[c]) { weight += wc; height += _greenhouseRoof[c] * wc; }
+            if (_greenhouseCovered[d]) { weight += wd; height += _greenhouseRoof[d] * wd; }
+            float roofLocal = weight > 0.0001f ? height / weight : box.max.y;
+            // The building is only turned about the vertical, so a local height is a world one
+            // offset by the building's own.
+            roofY = point.y + (roofLocal - local.y);
+            return true;
+        }
+
+        // How far inside a wall the point stands, in metres: 0 at the wall or outside, and the
+        // room it is in (0 school, 1 greenhouse, -1 none). Heights count only as far as being
+        // between floor and ceiling; it is the walls a person walks through.
+        private float IndoorDepth(Vector3 point, out int room)
+        {
+            room = -1;
+            if (_schoolRoomKnown && point.y > _schoolRoomFloor - 0.5f && point.y < _schoolRoomCeiling)
+            {
+                float dx = point.x - _schoolRoomCentre.x;
+                float dz = point.z - _schoolRoomCentre.z;
+                float depth = _schoolGlassRadius - Mathf.Sqrt(dx * dx + dz * dz);
+                if (depth > 0f)
+                {
+                    room = 0;
+                    return depth;
+                }
+            }
+            float greenhouseDepth, roof;
+            if (GreenhouseLocate(point, out greenhouseDepth, out roof) && greenhouseDepth > 0f && point.y < roof)
+            {
+                room = 1;
+                return greenhouseDepth;
+            }
+            return 0f;
+        }
+
+        // Neither the leaves nor the rain collide with anything, so both fall straight through the
+        // roof and blow in through the windows. Every frame, anything of either that is in the room
+        // - or, for fast rain, about to reach the roof this frame - is ended before it is drawn.
+        // Seen from outside, a leaf vanishes as it meets the glass and a drop as it meets the roof,
+        // which is where they would have stopped anyway.
+        private void KeepWeatherOutOfSchool()
+        {
+            if (!_schoolRoomKnown && !_greenhouseKnown)
+                return;
+            float step = Mathf.Max(Time.deltaTime, 0.02f);
+            if (_rainObject != null && _rainObject.activeInHierarchy)
+                _schoolCulledRain += CullParticlesInSchoolRoom(_rainParticles, step * 1.6f);
+            for (int i = 0; i < _leafEmitters.Count; i++)
+                if (_leafEmitters[i] != null)
+                    _schoolCulledLeaves += CullParticlesInSchoolRoom(_leafEmitters[i].System, step);
+            _schoolCulledLeaves += CullParticlesInSchoolRoom(_leafKick, step);
+
+            float now = Time.unscaledTime;
+            if (now >= _nextSchoolCullLog)
+            {
+                _nextSchoolCullLog = now + 60f;
+                if (_schoolCulledRain > 0 || _schoolCulledLeaves > 0)
+                    Logger.LogInfo("ROOMS kept out rain=" + _schoolCulledRain + " leaves=" +
+                        _schoolCulledLeaves + " in the last minute");
+                _schoolCulledRain = _schoolCulledLeaves = 0;
+            }
+        }
+
+        private int CullParticlesInSchoolRoom(ParticleSystem system, float lookahead)
+        {
+            if (system == null || system.particleCount == 0)
+                return 0;
+            // Most systems are nowhere near the school; their particle bounds say so for free.
+            Renderer renderer = system.GetComponent<Renderer>();
+            if (renderer == null)
+                return 0;
+            Bounds bounds = renderer.bounds;
+            if (!(_schoolRoomKnown && bounds.Intersects(_schoolRoomBounds)) &&
+                !(_greenhouseKnown && bounds.Intersects(_greenhouseWorldBounds)))
+                return 0;
+            if (_schoolCullParticles.Length < system.particleCount)
+                _schoolCullParticles = new ParticleSystem.Particle[system.particleCount + 128];
+            int count = ReadLeafParticles(system, _schoolCullParticles, _schoolCullParticles.Length, 0);
+            ParticleSystem.MainModule main = system.main;
+            Transform space = main.simulationSpace == ParticleSystemSimulationSpace.Custom
+                ? main.customSimulationSpace : system.transform;
+            bool local = main.simulationSpace != ParticleSystemSimulationSpace.World && space != null;
+            int culled = 0;
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 position = _schoolCullParticles[i].position;
+                Vector3 velocity = _schoolCullParticles[i].velocity;
+                if (local)
+                {
+                    position = space.TransformPoint(position);
+                    velocity = space.TransformVector(velocity);
+                }
+                // Where it will be after this frame's step as well as where it is: rain moves a
+                // metre a frame, and would otherwise be drawn once inside before it was caught.
+                Vector3 next = position + velocity * lookahead;
+                if (!IsInsideAnyRoom(position) && !IsInsideAnyRoom(next))
+                    continue;
+                _schoolCullParticles[i].remainingLifetime = 0f;
+                culled++;
+            }
+            if (culled > 0)
+                WriteLeafParticles(system, _schoolCullParticles, count, 0);
+            return culled;
+        }
+
+        private void SetSchoolGlassInside(bool inside)
+        {
+            if (inside != _schoolCameraInside)
+                Logger.LogInfo("SCHOOL GLASS camera " + (inside ? "entered" : "left") + " the room");
+            _schoolCameraInside = inside;
+            _nextSchoolGlassAssert = Time.unscaledTime + 0.5f;
+            for (int i = 0; i < _schoolGlassRenderers.Count; i++)
+            {
+                Renderer renderer = _schoolGlassRenderers[i];
+                if (renderer == null)
+                    continue;
+                Material[] materials = renderer.sharedMaterials;
+                for (int m = 0; m < materials.Length; m++)
+                {
+                    Material material = materials[m];
+                    if (material == null)
+                        continue;
+                    int original;
+                    if (!_schoolGlassOriginalQueues.TryGetValue(material, out original))
+                    {
+                        if (material.renderQueue <= 2500 || material.renderQueue >= SchoolGlassInsideQueue)
+                            continue;
+                        original = material.renderQueue;
+                        _schoolGlassOriginalQueues.Add(material, original);
+                    }
+                    int wanted = inside ? SchoolGlassInsideQueue : original;
+                    if (material.renderQueue != wanted)
+                        material.renderQueue = wanted;
+                }
+            }
+            if (inside)
+                return;
+            // A material the tint manager has since swapped off the glass still has to go back.
+            foreach (KeyValuePair<Material, int> pair in _schoolGlassOriginalQueues)
+                if (pair.Key != null && pair.Key.renderQueue == SchoolGlassInsideQueue)
+                    pair.Key.renderQueue = pair.Value;
+        }
+
+        private void RestoreSchoolGlassOrder()
+        {
+            foreach (KeyValuePair<Material, int> pair in _schoolGlassOriginalQueues)
+                if (pair.Key != null)
+                    pair.Key.renderQueue = pair.Value;
+            _schoolGlassOriginalQueues.Clear();
+            _schoolGlassRenderers.Clear();
+            _schoolRingRenderer = null;
+            _schoolCameraInside = false;
+            _schoolRoomKnown = false;
+            _nextSchoolScan = 0f;
+            _greenhouseKnown = false;
+            _greenhouseFrame = null;
+            _nextGreenhouseScan = 0f;
         }
 
         private void AddDeskLampLight(Transform source, string holderName, Vector3 position)
@@ -8967,7 +10921,7 @@ namespace OnTogetherDayAndNight
             return bounds.size.x <= 0.60f && bounds.size.y <= 0.90f && bounds.size.z <= 0.60f;
         }
 
-        private void AddSpecialLight(Transform parent, string holderName, Vector3 position, Color color,
+        private Light AddSpecialLight(Transform parent, string holderName, Vector3 position, Color color,
             float range, float dayIntensity, float nightIntensity, bool reserveBudget)
         {
             GameObject holder = new GameObject(holderName);
@@ -8986,6 +10940,7 @@ namespace OnTogetherDayAndNight
             state.NightIntensity = nightIntensity;
             state.ReserveBudget = reserveBudget;
             _specialLocalLights.Add(light, state);
+            return light;
         }
 
         // The shipped Fire Red/Fire Yellow materials do expose emissive property names, but the
@@ -9415,6 +11370,7 @@ namespace OnTogetherDayAndNight
             if (_haloMaterial != null)
                 _haloMaterial.color = new Color(1f, 0.86f, 0.62f, 0.85f * _lampWeight);
             UpdateDeckStringLightColors();
+            UpdateSchoolRingGlow();
 
             if (_lampLights.Count == 0)
                 return;
@@ -9564,6 +11520,7 @@ namespace OnTogetherDayAndNight
             _lampRootIds.Clear();
             _sceneFeatureLightSourceIds.Clear();
             _nextSceneFeatureLampRescan = 0f;
+            DestroySchoolRingGlows();
         }
 
         private void RestoreShadowCasting()
@@ -11443,6 +13400,9 @@ namespace OnTogetherDayAndNight
                 string hitName = NormalizeSceneName(hit.collider.gameObject.name);
                 if (hit.normal.y < 0.42f || hitName.IndexOf("player") >= 0 || hitName.IndexOf("avatar") >= 0)
                     continue;
+                // The downward ray should meet the school's roof first, but never splash indoors.
+                if (IsBelowAnyCeiling(hit.point))
+                    continue;
 
                 ParticleSystem.EmitParams emit = new ParticleSystem.EmitParams();
                 emit.position = hit.point + hit.normal * 0.035f;
@@ -11483,6 +13443,25 @@ namespace OnTogetherDayAndNight
                 _thunderAudioSource.spatialBlend = 0f;
                 _thunderAudioSource.ignoreListenerPause = true;
             }
+            if (_indoorWeatherAudioObject == null)
+            {
+                // The same three layers again as heard from indoors. Filters act on every source
+                // on their own object, so the indoor copies live on a second one: muffled by the
+                // roof and ringing in the room, with settings that never move while it is heard.
+                _indoorWeatherAudioObject = new GameObject("LookCare Weather Audio (indoors)");
+                DontDestroyOnLoad(_indoorWeatherAudioObject);
+                _indoorRainAudioSource = AddWeatherSource(_indoorWeatherAudioObject, true);
+                _indoorRainDetailAudioSource = AddWeatherSource(_indoorWeatherAudioObject, true);
+                _indoorThunderAudioSource = AddWeatherSource(_indoorWeatherAudioObject, false);
+                _indoorRainAudioSource.volume = 0f;
+                _indoorRainDetailAudioSource.volume = 0f;
+                _indoorThunderAudioSource.volume = 0f;
+                _rainIndoorLowPass = _indoorWeatherAudioObject.AddComponent<AudioLowPassFilter>();
+                _rainIndoorLowPass.lowpassResonanceQ = 1f;
+                _rainIndoorReverb = _indoorWeatherAudioObject.AddComponent<AudioReverbFilter>();
+                _indoorRainRoom = -1;
+                ConfigureIndoorRainRoom(0);
+            }
             if ((_rainAudioClip == null || _rainDetailAudioClip == null || _thunderAudioClip == null) &&
                 Time.unscaledTime >= _nextWeatherAudioProbe)
             {
@@ -11496,6 +13475,26 @@ namespace OnTogetherDayAndNight
                 _rainAudioSource.clip = _rainAudioClip;
             if (_rainDetailAudioSource != null && _rainDetailAudioSource.clip != _rainDetailAudioClip)
                 _rainDetailAudioSource.clip = _rainDetailAudioClip;
+            if (_indoorRainAudioSource != null && _indoorRainAudioSource.clip != _rainAudioClip)
+            {
+                _indoorRainAudioSource.Stop();
+                _indoorRainAudioSource.clip = _rainAudioClip;
+            }
+            if (_indoorRainDetailAudioSource != null && _indoorRainDetailAudioSource.clip != _rainDetailAudioClip)
+            {
+                _indoorRainDetailAudioSource.Stop();
+                _indoorRainDetailAudioSource.clip = _rainDetailAudioClip;
+            }
+        }
+
+        private static AudioSource AddWeatherSource(GameObject holder, bool loop)
+        {
+            AudioSource source = holder.AddComponent<AudioSource>();
+            source.loop = loop;
+            source.playOnAwake = false;
+            source.spatialBlend = 0f;
+            source.ignoreListenerPause = true;
+            return source;
         }
 
         private void ResolveBuiltInRainLayers()
@@ -11565,50 +13564,159 @@ namespace OnTogetherDayAndNight
             return null;
         }
 
+        // The room's sound. Only ever changed while nothing is heard through it - the rooms are
+        // far apart, so the player is outdoors in between - which is what keeps it from sweeping.
+        // School: a mid-sized room walled in glass under a solid roof - the top taken well off,
+        // and a second and a half of tail, high frequencies dying first as off glass and wood.
+        // Greenhouse: rain drums on a glass roof right overhead, so it keeps far more of its top
+        // and rings only briefly in the small room.
+        private void ConfigureIndoorRainRoom(int room)
+        {
+            if (room < 0 || room == _indoorRainRoom || _rainIndoorLowPass == null || _rainIndoorReverb == null)
+                return;
+            _indoorRainRoom = room;
+            bool greenhouse = room == 1;
+            _rainIndoorLowPass.cutoffFrequency = greenhouse ? 4200f : 1500f;
+            AudioReverbFilter reverb = _rainIndoorReverb;
+            reverb.reverbPreset = AudioReverbPreset.User;
+            reverb.dryLevel = 0f;
+            reverb.room = greenhouse ? -1100f : -700f;
+            reverb.roomHF = greenhouse ? -400f : -700f;
+            reverb.roomLF = 0f;
+            reverb.decayTime = greenhouse ? 0.7f : 1.4f;
+            reverb.decayHFRatio = greenhouse ? 0.8f : 0.6f;
+            reverb.reflectionsLevel = greenhouse ? -700f : -900f;
+            reverb.reflectionsDelay = greenhouse ? 0.006f : 0.012f;
+            reverb.reverbLevel = greenhouse ? -700f : -500f;
+            reverb.reverbDelay = greenhouse ? 0.011f : 0.02f;
+            reverb.hfReference = 5000f;
+            reverb.lfReference = 250f;
+            reverb.diffusion = 100f;
+            reverb.density = 100f;
+        }
+
+        // How much of the rain is heard as from indoors, 0 to 1, from where the player stands:
+        // nothing at the wall, all of it half a metre in. Only the two layers' volumes
+        // follow it - each has its own fixed sound - so walking through the door is a plain
+        // cross-fade with no filter moving. Falls back to the camera before a player exists.
+        private float UpdateIndoorRainSound()
+        {
+            Vector3 position;
+            Transform player = LocalPlayerTransform();
+            if (player != null)
+                position = player.position;
+            else
+            {
+                Camera camera = _worldCamera != null ? _worldCamera : Camera.main;
+                if (camera == null)
+                    return _indoorRainWeight;
+                position = camera.transform.position;
+            }
+            int room;
+            float depth = IndoorDepth(position, out room);
+            if (room >= 0 && _indoorRainWeight < 0.001f)
+                ConfigureIndoorRainRoom(room);
+            // A room other than the one configured is never heard until its settings are in.
+            float target = room >= 0 && room == _indoorRainRoom
+                ? Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(depth / IndoorRainFadeDepth)) : 0f;
+            // Smoothed a little so a teleport or a seat snap is not a click.
+            _indoorRainWeight = Mathf.MoveTowards(_indoorRainWeight, target, Time.unscaledDeltaTime * 4f);
+            return _indoorRainWeight;
+        }
+
+        // MonoSingleton<T>.I searches the scene every time it is read while there is no
+        // instance, so the answer is cached and only looked up again every couple of seconds.
+        private Transform LocalPlayerTransform()
+        {
+            if (_walkerTransform == null && Time.unscaledTime >= _nextWalkerLookup)
+            {
+                _nextWalkerLookup = Time.unscaledTime + 2f;
+                FollowScript follow = MonoSingleton<FollowScript>.I;
+                _walkerTransform = follow != null ? follow.FollowTarget : null;
+            }
+            return _walkerTransform;
+        }
+
+        // Short: furniture and the glass keep a player half a metre or more off the wall, and
+        // standing there is still being indoors.
+        private const float IndoorRainFadeDepth = 0.5f;
+        // Indoors the rain is heard through a roof: a little quieter overall.
+        private const float IndoorRainLevel = 0.8f;
+
+        // The outdoor layer and its indoor copy start on the same audio sample, so the cross-fade
+        // between them only ever changes the balance: two copies out of step would comb.
+        private static void PlayWeatherPair(AudioSource outdoor, AudioSource indoor, float pitch, float start)
+        {
+            double at = AudioSettings.dspTime + 0.05;
+            outdoor.pitch = pitch;
+            outdoor.time = start;
+            outdoor.PlayScheduled(at);
+            if (indoor == null || indoor.clip != outdoor.clip)
+                return;
+            indoor.pitch = pitch;
+            indoor.time = start;
+            indoor.PlayScheduled(at);
+        }
+
         private void UpdateWeatherAudioAndThunder()
         {
             if (_weatherAudioObject == null)
                 return;
             float volume = Mathf.Clamp01(_rainAudioVolume.Value) * _rainBlend;
+            float indoor = UpdateIndoorRainSound();
+            float outdoorGain = 1f - indoor;
+            float indoorGain = indoor * IndoorRainLevel;
             bool hasDetail = _rainDetailAudioSource != null && _rainDetailAudioClip != null;
-            _rainAudioSource.volume = volume * (hasDetail ? 0.68f : 1f);
+            float baseVolume = volume * (hasDetail ? 0.68f : 1f);
+            _rainAudioSource.volume = baseVolume * outdoorGain;
+            if (_indoorRainAudioSource != null)
+                _indoorRainAudioSource.volume = baseVolume * indoorGain;
             if (volume > 0.01f && _rainAudioClip != null)
             {
                 if (!_rainAudioSource.isPlaying)
                 {
-                    _rainAudioSource.pitch = 1f;
-                    if (_rainAudioClip.length > 1f)
-                        _rainAudioSource.time = (float)_weatherRandom.NextDouble() * (_rainAudioClip.length - 0.1f);
-                    _rainAudioSource.Play();
+                    float start = _rainAudioClip.length > 1f
+                        ? (float)_weatherRandom.NextDouble() * (_rainAudioClip.length - 0.1f) : 0f;
+                    PlayWeatherPair(_rainAudioSource, _indoorRainAudioSource, 1f, start);
                 }
             }
             else if (_rainAudioSource.isPlaying)
             {
                 _rainAudioSource.Stop();
+                if (_indoorRainAudioSource != null)
+                    _indoorRainAudioSource.Stop();
             }
 
             if (hasDetail)
             {
-                _rainDetailAudioSource.volume = volume * 0.32f;
+                _rainDetailAudioSource.volume = volume * 0.32f * outdoorGain;
+                if (_indoorRainDetailAudioSource != null)
+                    _indoorRainDetailAudioSource.volume = volume * 0.32f * indoorGain;
                 if (volume > 0.01f)
                 {
                     if (!_rainDetailAudioSource.isPlaying)
                     {
                         // A tiny pitch offset plus a random phase prevents even a fallback duplicate
                         // clip from exposing its loop point at the same moment as the base layer.
-                        _rainDetailAudioSource.pitch = ReferenceEquals(_rainDetailAudioClip, _rainAudioClip)
-                            ? 0.973f : 0.992f;
-                        if (_rainDetailAudioClip.length > 1f)
-                            _rainDetailAudioSource.time = (float)_weatherRandom.NextDouble() *
-                                (_rainDetailAudioClip.length - 0.1f);
-                        _rainDetailAudioSource.Play();
+                        float pitch = ReferenceEquals(_rainDetailAudioClip, _rainAudioClip) ? 0.973f : 0.992f;
+                        float start = _rainDetailAudioClip.length > 1f
+                            ? (float)_weatherRandom.NextDouble() * (_rainDetailAudioClip.length - 0.1f) : 0f;
+                        PlayWeatherPair(_rainDetailAudioSource, _indoorRainDetailAudioSource, pitch, start);
                     }
                 }
                 else if (_rainDetailAudioSource.isPlaying)
                 {
                     _rainDetailAudioSource.Stop();
+                    if (_indoorRainDetailAudioSource != null)
+                        _indoorRainDetailAudioSource.Stop();
                 }
             }
+            // A one-shot's own level is fixed when it starts; the sources' volumes are what carry
+            // the cross-fade, so walking out in the middle of a roll still moves it outdoors.
+            if (_thunderAudioSource != null)
+                _thunderAudioSource.volume = outdoorGain;
+            if (_indoorThunderAudioSource != null)
+                _indoorThunderAudioSource.volume = indoorGain;
 
             float now = Time.unscaledTime;
             float configuredThunderChance = Mathf.Clamp(_thunderChancePerMinute.Value, 0f, 12f);
@@ -11620,6 +13728,8 @@ namespace OnTogetherDayAndNight
                 _nextThunderRoll = now + 1f;
                 if (_thunderAudioSource != null && _thunderAudioSource.isPlaying)
                     _thunderAudioSource.Stop();
+                if (_indoorThunderAudioSource != null && _indoorThunderAudioSource.isPlaying)
+                    _indoorThunderAudioSource.Stop();
                 return;
             }
             if (_rainBlend >= 0.82f && now >= _nextThunderRoll)
@@ -11630,7 +13740,11 @@ namespace OnTogetherDayAndNight
                 {
                     _lightningFlash = 1f;
                     if (_thunderAudioClip != null)
+                    {
                         _thunderAudioSource.PlayOneShot(_thunderAudioClip, volume * 0.9f);
+                        if (_indoorThunderAudioSource != null)
+                            _indoorThunderAudioSource.PlayOneShot(_thunderAudioClip, volume * 0.9f);
+                    }
                     Logger.LogInfo("WEATHER lightning/thunder");
                 }
             }
@@ -12449,6 +14563,15 @@ namespace OnTogetherDayAndNight
             _splashDiagnosticWritten = false;
             if (_weatherAudioObject != null) Destroy(_weatherAudioObject);
             _weatherAudioObject = null;
+            if (_indoorWeatherAudioObject != null) Destroy(_indoorWeatherAudioObject);
+            _indoorWeatherAudioObject = null;
+            _indoorRainAudioSource = null;
+            _indoorRainDetailAudioSource = null;
+            _indoorThunderAudioSource = null;
+            _rainIndoorLowPass = null;
+            _rainIndoorReverb = null;
+            _indoorRainRoom = -1;
+            _indoorRainWeight = 0f;
             _rainAudioSource = null;
             _rainDetailAudioSource = null;
             _thunderAudioSource = null;

@@ -1,3 +1,47 @@
+# 1.0.3
+
+The school opened. The game's 2026-09-28 update unlocked the round room inside the school, and
+this release is mostly about making it an indoor space: lit at night, dry when it rains, and
+sounding like a room. The greenhouse gets the same treatment.
+
+It also turns autumn on by default. Almost nobody seems to have found the season switch in 1.0.2,
+so new installs now start in autumn, with a retuned set of picture defaults to go with it.
+
+- **Autumn is the default theme**, and about thirty picture settings have new defaults - grading,
+  sky and twilight, shade, sun and water - tuned together with the autumn palette. Existing
+  configs are migrated one entry at a time: a setting is only moved to the new default if it
+  still holds the old default, so anything changed from the F11 menu or in the cfg is left as it
+  is. Summer was the old default, so a config still on it moves to autumn once; set
+  `Season / Theme` back to Summer in F11 if you prefer it, and it stays there.
+
+- **School ceiling lights.** The white undersides of the two ceiling rings glow at night, and five
+  downlights under them light the room (`Lamps / School ceiling ring lights`, `School ceiling
+  ring brightness`). Spot lights rather than point lights, with a cone kept off the curved cove,
+  because a point light left a hard hotspot on the ceiling and grazing light made the Toon
+  shading on the cove break into jagged steps. A soft wash brightens the flat of the ceiling.
+
+- **Leaves and lamp halos seen through the school glass are tinted by it.** They are drawn after
+  the glass, so from inside they showed through untinted; while the camera is in the room the
+  glass is moved behind them in the draw order, and put back as soon as it leaves.
+
+- **No more weather indoors.** Neither the leaves nor the rain collide with anything, so both fell
+  through the school roof and blew in through the windows. Falling leaves, rain, splashes and
+  settled leaves are now kept out of the school and the greenhouse. The greenhouse's octagonal
+  walls and pitched roof are measured off the building itself, so rain stops at the roof and
+  not in mid-air beside it.
+
+- **Rain sounds different indoors**, in the school and in the greenhouse: muffled by the roof, with
+  a short room echo - longer in the school, brighter under the greenhouse glass. The first version
+  swept a filter as you walked through the door, which sounded like a wah pedal. Now there are two
+  fixed versions of the rain playing in step, and walking in simply cross-fades between them
+  within the first half metre inside the wall, so anywhere in the room - right up against the
+  glass - sounds indoors. Thunder follows the same fade.
+
+- **Indoor plants stay green in autumn.** The greenhouse is warm and the school's planters are
+  tended, but they share materials with the island's greenery, so they had turned orange with
+  everything else. Indoor plants now get their own summer-coloured copies, and any round tree
+  crown standing indoors keeps its summer colours and sheds no leaves.
+
 # 1.0.2
 
 The autumn release. The island can be repainted in red, orange and gold; leaves fall from twenty

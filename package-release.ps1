@@ -60,7 +60,10 @@ $pluginDirectory = Join-Path $packageRoot 'BepInEx\plugins\On-Together_Day_and_N
 
 New-Item -ItemType Directory -Force -Path $releaseRoot | Out-Null
 Remove-Item -LiteralPath $packageRoot -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $zipPath) {
+    try { Remove-Item -LiteralPath $zipPath -Force -ErrorAction Stop }
+    catch { throw "Cannot replace $zipPath - another program has it open (an archive tool, an Explorer preview, an upload dialog). Close it and run again." }
+}
 New-Item -ItemType Directory -Force -Path $pluginDirectory | Out-Null
 
 $dllPath = Join-Path $PSScriptRoot 'On-Together_Day_and_Night.dll'

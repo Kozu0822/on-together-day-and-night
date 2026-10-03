@@ -5,7 +5,8 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $output = Join-Path $PSScriptRoot 'On-Together_Day_and_Night.dll'
 $stagingDirectory = Join-Path $root '.build\On-Together_Day_and_Night'
 $stagedOutput = Join-Path $stagingDirectory 'On-Together_Day_and_Night.dll'
-$source = Join-Path $PSScriptRoot 'src\DayAndNightPlugin.cs'
+# Every source file under src: the plugin, and the synth it shares with tools\ActivitySynthPreview.
+$sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | ForEach-Object { $_.FullName })
 
 $references = @(
     (Join-Path $root 'BepInEx\core\BepInEx.dll'),
@@ -17,6 +18,7 @@ $references = @(
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.TextRenderingModule.dll'),
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.UIModule.dll'),
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.AudioModule.dll'),
+    (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.AnimationModule.dll'),
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.UnityWebRequestModule.dll'),
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.UnityWebRequestAudioModule.dll'),
     (Join-Path $root 'OnTogether_Data\Managed\UnityEngine.ParticleSystemModule.dll'),
@@ -30,7 +32,7 @@ $references = @(
 )
 
 New-Item -ItemType Directory -Force -Path $stagingDirectory | Out-Null
-& $compiler /nologo /target:library /optimize+ /out:$stagedOutput ($references | ForEach-Object { '/reference:' + $_ }) $source
+& $compiler /nologo /target:library /optimize+ /out:$stagedOutput ($references | ForEach-Object { '/reference:' + $_ }) $sources
 if ($LASTEXITCODE -ne 0) { throw "csc failed with exit code $LASTEXITCODE" }
 
 try {
